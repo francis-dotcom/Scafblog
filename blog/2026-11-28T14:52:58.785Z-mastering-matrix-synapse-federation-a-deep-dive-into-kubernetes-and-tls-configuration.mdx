@@ -1,0 +1,517 @@
+---
+slug: mastering-matrix-synapse-federation-a-deep-dive-into-kubernetes-and-tls-configuration
+title: "Mastering Matrix Synapse Federation: A Deep Dive into Kubernetes and TLS Configuration"
+authors: [francis]
+tags: [kubernetes, matrix, devops, tls]
+date: 2026-11-28T14:52:58.785Z
+description: "A Matrix homeserver's server name is the domain in the IDs of its users
+example.com in @admin:example.com and
+#room:example.com. Federation lets the users of one homeserver take
+Synapse's federation docs).
+This post runs two Synapse homeservers, a.example.test and
+b.example.test, in one kind cluster. Both come from
+recipe matrix-synapse
+Kapitan, with its
+federation. The project is
+matrix-federation
+check script deploys it to a new kind
+a.example.test joins a room of b.example.test and both admins read
+b.example.test runs without the option, and with 502 while
+a.example.test lacks one setting that only this cluster needs.
+By default, other servers reach a homeserver at its server name on port
+https://<server_name>/.well-known/matrix/server, served on port 443,
+https://<server_name>/ on port 443 already reaches Synapse, Synapse can
+serve_server_wellknown: true,
+Synapse's delegation docs).
+a.example.test, b.example.test answers:
+{"m.server":"b.example.test:443"}
+
+The server name therefore has to resolve to an address where port 443
+/_matrix and
+/.well-known/matrix/server have to reach Synapse's listener behind it.
+federation_verify_certificates
+10.0.0.0/8, which its default
+ip_range_blacklist
+Two servers in one cluster meet these needs differently from a server on
+
+
+
+Need
+Here, in one kind cluster
+A server on the internet
+
+
+
+
+The name resolves
+CoreDNS rewrites it to the Service matrix-tls of the server's namespace
+a public DNS record
+
+
+TLS on port 443
+nginx in the Deployment matrix-tls, with a certificate that check signs with its own CA
+the ingress, with a certificate of a public CA
+
+
+The certificate is trusted
+
+federation_custom_ca_list names that CA
+the CAs of the operating environment, Synapse's default
+
+
+The address may be called
+
+ip_range_whitelist: [10.96.0.0/12], kind's Service addresses
+a public address, outside ip_range_blacklist
+
+
+
+
+federation_custom_ca_list
+A recipe is a directory of Kapitan classes, published as a signed OCI
+matrix-synapse 1.0.0 runs Synapse 1.164.2
+from element-hq's image as the StatefulSet matrix-synapse, with a
+claim for the signing key and the media. Synapse reads its settings
+from the YAML files of the ConfigMap matrix-synapse at /config. The
+Job matrix-synapse-admin registers the first admin. Federation is off
+unless the option is on. The recipe renders with the
+kubernetes generator 1.14.0.
+postgresql 1.1.1, which matrix-synapse
+includes, renders the CloudNativePG Cluster postgresql-cluster
+with PostgreSQL 18.6 for Synapse's database, with the
+cloudnative-pg generator 1.1.0.
+cnpg 1.0.3 is the CloudNativePG operator 1.30.1, here
+with its CRDs, in the target cnpg.
+fetch/targets/recipes.yml pins the two recipes the targets include:
+parameters:
+  kapitan:
+    dependencies:
+      - type: oci
+        source: ghcr.io/kadet-hub/recipes/cnpg:1.0.3@sha256:f38aafdaf2a7ff8fe9a3356e435d05d23f0e7584299f7b326d7f25f2500a2343
+        output_path: inventory/classes/recipes/cnpg
+      - type: oci
+        source: ghcr.io/kadet-hub/recipes/matrix-synapse:1.0.0@sha256:53c575c0f9d62a0b9506c2aa98fb63f35f1f6a00362c4c6a6eb2abdf7e85d885
+        output_path: inventory/classes/recipes/matrix-synapse
+
+check adds postgresql 1.1.1 at the digest that the index record of
+includes. It verifies the signed
+index, the three recipes and the two generators they
+digest, as the
+Open WebUI and SearXNG post
+inventory/targets/synapse-a.yml:
+classes:
+  - recipes.matrix-synapse
+  - recipes.matrix-synapse.federation
+  - federated
+parameters:
+  namespace: synapse-a
+  kapitan:
+    vars:
+      target: synapse-a
+  federated:
+    name: a
+
+The option is the class recipes.matrix-synapse.federation, listed after
+synapse-b.yml is the same with b in place of a.
+The recipe keeps its federation settings in the file federation.yaml
+federation_domain_whitelist: [] denies federation with every
+synapse-b:
+federation.yaml: |
+  listeners:
+    - port: 8008
+      type: http
+      x_forwarded: true
+      resources:
+        - names:
+            - client
+            - federation
+  serve_server_wellknown: true
+
+The listener on port 8008 now serves the federation API next to the
+The class inventory/classes/federated.yml holds what both servers
+federated.name sets the server name and the paths of the
+refs:
+parameters:
+  applications:
+    matrix-synapse:
+      server_name: ${federated.name}.example.test
+      registration_shared_secret: ?{base64:federated/${federated.name}/registration-shared-secret||random:str:32}
+      admin:
+        username: admin
+        password: ?{base64:federated/${federated.name}/admin-password||random:str:24}
+    # One node: further instances on it would share its disk.
+    postgresql:
+      instances: 1
+  components:
+    matrix-synapse:
+      config_maps:
+        config:
+          data:
+            kind.yaml:
+              value: |
+                federation_custom_ca_list:
+                  - /secrets/ca.crt
+                ip_range_whitelist:
+                  - 10.96.0.0/12
+      secrets:
+        credentials:
+          string_data:
+            ca.crt:
+              value: ?{base64:federated/ca.crt}
+
+kind.yaml is a third file in the ConfigMap, with the two settings from
+matrix-synapse, which the StatefulSet mounts at
+/secrets.
+The same class adds the component matrix-tls, nginx from the image
+docker.io/nginxinc/nginx-unprivileged:1.31.7-alpine, pinned by digest.
+server {
+  listen 8443 ssl;
+  ssl_certificate /tls/tls.crt;
+  ssl_certificate_key /tls/tls.key;
+  location / {
+    proxy_pass http://matrix-synapse:8008;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Forwarded-Proto https;
+  }
+}
+
+The certificate and the key come from the refs federated/a.crt and
+federated/a.key, or the pair of b. This component is what a real
+check creates the CA and one certificate per server, valid for two
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 \
+  -subj '/CN=matrix-federation example CA' -addext basicConstraints=critical,CA:TRUE \
+  -addext keyUsage=critical,keyCertSign,cRLSign -keyout ca.key -out ca.crt
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj /CN=a.example.test \
+  -addext subjectAltName=DNS:a.example.test -keyout a.key -out a.csr
+openssl x509 -req -in a.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 2 \
+  -copy_extensions copy -out a.crt
+kapitan refs --write base64:federated/a.crt -f a.crt
+
+ec_paramgen_curve:prime256v1 is OpenSSL's name for the curve P-256.
+check runs the same for b and writes ca.crt, a.key, b.crt and
+b.key to refs of the same form. A repository writes these refs once,
+--reveal writes all refs into the Secrets.
+The recipes are written for the omegaconf inventory backend, which
+.kapitan selects. The two compiles write 42 files for the targets
+cnpg, synapse-a and synapse-b. Chainsaw then applies them to the
+First CoreDNS gets one rewrite rule per server and restarts:
+rewrite name exact a.example.test matrix-tls.synapse-a.svc.cluster.local answer auto
+
+A pod that looks up a.example.test then gets the address of the
+matrix-tls in synapse-a, as a public DNS record would give
+Then come the namespaces, at Pod Security restricted, and the
+Cluster goes first,
+matrix-synapse and the
+matrix-tls are ready and the Job matrix-synapse-admin is
+To run it:
+matrix-federation/check
+
+It needs gh (logged in), jq, oras, uv, kind, kubectl,
+chainsaw, curl, openssl and docker. With KEEP=1, the cluster
+tests/federate.sh reaches the client API of each server through
+kubectl port-forward to its Service matrix-synapse and logs in both
+b.example.test creates a public room with the
+#fed:b.example.test and sends a message. The admin of
+a.example.test then joins the room by its alias, through the client
+a.example.test:
+curl -H "Authorization: Bearer $token" -H 'Content-Type: application/json' --data '{}' \
+  "$a/_matrix/client/v3/join/%23fed%3Ab.example.test"
+
+$a stands for the local end of the port-forward to a.example.test.
+a.example.test then has to find the message of b.example.test in the
+b.example.test the reply. Each admin
+The CI log has no Synapse logs. In a local run of the same check,
+a.example.test logged the join like this, shortened to the
+Fetching https://b.example.test/.well-known/matrix/server
+Response from .well-known: {'m.server': 'b.example.test:443'}
+{GET-O-1} [b.example.test] Completed request: 200 OK in 4.53 secs, got 87 bytes - GET matrix-federation://b.example.test/_matrix/federation/v1/query/directory?room_alias=%23fed%3Ab.example.test
+{GET-O-2} [b.example.test] Completed request: 200 OK in 0.02 secs, got 428 bytes - GET matrix-federation://b.example.test/_matrix/federation/v1/make_join/...
+{PUT-O-3} [b.example.test] Completed request: 200 OK in 0.08 secs, got 5089 bytes - PUT matrix-federation://b.example.test/_matrix/federation/v2/send_join/...
+
+It fetched the well-known file, looked up the alias through the
+b.example.test and joined the room with make_join
+send_join. The reply went out later as a PUT to
+/_matrix/federation/v1/send/, which b.example.test answered with
+check compiles each of the two failing cases from a copy of the
+federate.sh applies that ConfigMap and replaces the pod
+matrix-synapse-0, because Synapse reads its configuration only when it
+The copy leaves recipes.matrix-synapse.federation out of
+synapse-b.yml. check requires that its ConfigMap lack the resource
+federation and carry federation_domain_whitelist: [] again. A join
+#fed-off:b.example.test then has to return 404.
+It returns 404 with M_NOT_FOUND. In the local run, the listener of
+b.example.test answered the alias lookup with
+404 - Unrecognized request, and a.example.test passed the 404 on to
+Error retrieving alias #fed-off:b.example.test -> 404 Not Found
+SynapseError: 404 - Room alias #fed-off:b.example.test not found
+
+a.example.test still called port 443 here, because it had fetched the
+b.example.test for the first join. Synapse keeps a
+WELL_KNOWN_DEFAULT_CACHE_PERIOD in
+well_known_resolver.py).
+a.example.test
+b.example.test no longer serves the
+a.example.test does after its restart in the next case. The Service
+matrix-tls that the name resolves to has no port 8448, and what such a
+The copy leaves the two lines of ip_range_whitelist out of the class
+federated, and check compiles only synapse-a from it. federate.sh
+b.example.test back on its ConfigMap with the option, then
+a.example.test and replaces its pod. A
+#fed-open:b.example.test then has to return 502.
+It returns 502 with M_UNKNOWN. b.example.test resolves to the address
+matrix-tls in synapse-b. That address lies in kind's
+10.96.0.0/12, inside 10.0.0.0/8 of the default
+ip_range_blacklist. In the local run, the restarted Synapse fetched
+Blocked <address> from DNS resolution to b.example.test
+Failed to connect to b.example.test:8448: DNS lookup failed: no results for hostname lookup: b.example.test.
+SynapseError: 502 - Failed to fetch alias
+
+<address> stands for the address of that Service. Synapse removes a
+Run 42362659622
+3e1dd74 of main on 7 November
+ubuntu-24.04 runner. The folder matrix-federation
+kadet-hub/examples#172
+Verifying the index, the three recipes and the two generators, and
+federate.sh printed its first line 18 seconds later,
+check, up to
+@admin:a.example.test joined #fed:b.example.test (!-SORyCsTcZx0_NA6PCfCVhdx5FRhT0_6H61UKg15r-E) and read 'hello from b.example.test 16733', @admin:b.example.test read 'hello from a.example.test 2533'
+b.example.test without the option federation: the join got 404, M_NOT_FOUND
+a.example.test without ip_range_whitelist: the join got 502, M_UNKNOWN
+
+The internet. A public DNS name, a certificate of a public CA,
+Whom a server federates with. With the option, federation_domain_whitelist
+federation_domain_whitelist).
+kind.yaml.
+Where the signing keys come from. Synapse needs the signing key of each
+trusted_key_servers
+[]. The option replaces that file, so Synapse falls back to
+matrix.org and warns about it when it starts. In the local run,
+a.example.test asked matrix.org first for the key of
+b.example.test. That request failed with certificate verify failed,
+federation_custom_ca_list leaves only check's CA. Synapse
+b.example.test itself. check does not test
+High availability. Each server runs one Synapse pod, and one PostgreSQL
+Originally published at kadet-hub.org...."
+image: /img/blog/generated/mastering-matrix-synapse-federation-a-deep-dive-into-kubernetes-and-tls-configuration-cover.svg
+---
+ 
+<!--truncate-->
+ 
+import SocialShare from "@site/src/components/SocialShare";
+import GiscusComments from "@site/src/components/GiscusComments";
+import Newsletter from "@site/src/components/Newsletter";
+
+![Mastering Matrix Synapse Federation: A Deep Dive into Kubernetes and TLS Configuration](/img/blog/generated/mastering-matrix-synapse-federation-a-deep-dive-into-kubernetes-and-tls-configuration-cover.svg)
+
+*Photo credit: Scafblog automation*
+
+
+### The Strategic Role of Matrix in Decentralized Communication
+
+Matrix is a decentralized communication protocol designed to facilitate seamless interactions across different homeservers. Its federation capabilities allow users on distinct homeservers to communicate without being tethered to a single provider, thereby enhancing the ecosystem's diversity. However, the challenge of securely establishing this federation looms large, particularly concerning the implementation of Transport Layer Security (TLS) and well-known delegation mechanisms. This guide aims to provide a detailed approach to deploying Matrix Synapse homeservers within a Kubernetes environment, emphasizing the critical aspects of TLS configuration and well-known delegation for secure federation.
+
+### Choosing Kubernetes as the Deployment Framework
+
+Kubernetes stands out as an orchestration platform that simplifies the deployment and management of containerized applications. Its intrinsic capabilities for scaling, load balancing, and service discovery make it an optimal choice for deploying Matrix Synapse homeservers. In this guide, we will leverage Kind (Kubernetes in Docker) to create a local Kubernetes cluster, allowing for efficient development and testing without the overhead of managing a full cloud infrastructure. This setup enables developers to simulate a production-like environment while retaining flexibility, which is crucial for iterative development.
+
+### Setting Up a Local Kubernetes Cluster with Kind
+
+To kick off our deployment, we first need to install Kind and Docker. Once these tools are operational, we can create a new Kind cluster using the following command:
+
+```bash
+kind create cluster --name matrix-cluster
+```
+
+This command initializes a Kubernetes cluster named `matrix-cluster`. You can verify the cluster's status with:
+
+```bash
+kubectl cluster-info --context kind-matrix-cluster
+```
+
+Next, we must deploy the required resources for Matrix Synapse, including a PostgreSQL database for storing user data and messages. Below is a sample Kubernetes manifest to create the PostgreSQL deployment:
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+  namespace: synapse
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: postgres
+  template:
+    metadata:
+      labels:
+        app: postgres
+    spec:
+      containers:
+      - name: postgres
+        image: postgres:13
+        env:
+        - name: POSTGRES_DB
+          value: synapse
+        - name: POSTGRES_USER
+          value: synapse
+        - name: POSTGRES_PASSWORD
+          value: synapse_password
+        ports:
+        - containerPort: 5432
+```
+
+### Deploying Matrix Synapse Homeservers Using Kapitan
+
+With PostgreSQL in place, we can now deploy the Matrix Synapse homeservers. For this task, we will utilize Kapitan, a tool designed for managing Kubernetes manifests. Create a `matrix-synapse` recipe that encompasses the necessary configurations. Below is an example of how to define the deployment for a homeserver:
+
+```yaml
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: matrix-synapse
+  namespace: synapse
+spec:
+  serviceName: "matrix-synapse"
+  replicas: 1
+  selector:
+    matchLabels:
+      app: matrix-synapse
+  template:
+    metadata:
+      labels:
+        app: matrix-synapse
+    spec:
+      containers:
+      - name: synapse
+        image: matrixdotorg/synapse:latest
+        env:
+        - name: SYNAPSE_SERVER_NAME
+          value: "a.example.test"
+        - name: SYNAPSE_REPORT_STATS
+          value: "yes"
+        ports:
+        - containerPort: 8008
+```
+
+### Configuring TLS for Secure Inter-Homeserver Communication
+
+TLS is paramount for ensuring secure communication between Matrix homeservers. This section will guide you through generating and configuring TLS certificates. For local testing, you can create self-signed certificates using OpenSSL:
+
+```bash
+openssl req -x509 -newkey rsa:2048 -keyout server.key -out server.crt -days 365 -nodes -subj "/CN=a.example.test"
+```
+
+After generating the certificates, they must be mounted into your Synapse deployment. Update your StatefulSet definition to include a volume for the TLS certificates:
+
+```yaml
+volumes:
+- name: tls-secret
+  secret:
+    secretName: synapse-tls
+```
+
+Ensure your Synapse configuration (`homeserver.yaml`) includes the paths to the certificate and key:
+
+```yaml
+tls_certificate_path: "/path/to/server.crt"
+tls_private_key_path: "/path/to/server.key"
+```
+
+### Implementing Well-Known Delegation for Federation
+
+Well-known delegation is a crucial feature that allows other homeservers to discover how to interact with your homeserver. This is achieved through a well-known URI that points to the federation API. To enable this, configure the `serve_server_wellknown` option in your `homeserver.yaml`:
+
+```yaml
+serve_server_wellknown: true
+```
+
+When another homeserver queries your server's well-known endpoint, it should receive the appropriate response indicating how to communicate with it. The endpoint is typically accessed via:
+
+```
+https://<server_name>/.well-known/matrix/server
+```
+
+The expected response should look like this:
+
+```json
+{"m.server": "a.example.test:443"}
+```
+
+### Testing Federation Between Homeservers: Strategies and Tools
+
+After deploying the homeservers and configuring TLS and well-known delegation, it's time to test the federation. You can use the `curl` command to simulate a user joining a room on another homeserver. For instance:
+
+```bash
+curl -X POST -H "Authorization: Bearer $token" \
+-H 'Content-Type: application/json' \
+--data '{}' \
+"https://a.example.test/_matrix/client/v3/join/%23room_alias:example.com"
+```
+
+If everything is configured correctly, the response should indicate a successful join, and the logs should reflect the successful federation operations.
+
+### Common Pitfalls and Troubleshooting Strategies
+
+When setting up federation, several common issues may arise. Here are some troubleshooting tips to consider:
+
+1. **Certificate Verification Failures**: If you encounter issues with certificate verification, ensure that the certificates are correctly configured and that the homeservers can trust each other's certificates. Adjust the `federation_custom_ca_list` in your configuration to include the CA used for signing.
+
+2. **404 Not Found Errors**: This often indicates that the well-known endpoint is not configured correctly or that the homeserver is not reachable. Verify that DNS resolution for the server names is functioning properly and that the well-known endpoint is accessible.
+
+3. **502 Bad Gateway Errors**: This usually means that the homeserver cannot reach the other homeserver. Check network policies and ensure that the correct ports are open. 
+
+4. **Connection Timeouts**: If your homeservers cannot communicate, check firewall rules and ensure that necessary ports (e.g., 8008 for HTTP and 443 for HTTPS) are open and accessible.
+
+5. **Log Analysis**: Always check the logs of both homeservers for error messages that can provide insight into what might be going wrong. Use `kubectl logs <pod-name>` to retrieve logs from your Kubernetes pods.
+
+### Best Practices for High Availability and Security
+
+To maintain high availability and security in your Matrix deployment, consider the following best practices:
+
+- **Replicate your homeservers**: Deploy multiple replicas of your Synapse instances and utilize a load balancer to distribute traffic evenly.
+
+- **Regularly update your software**: Keep your Synapse and PostgreSQL deployments up to date with the latest security patches.
+
+- **Monitor your deployments**: Use monitoring tools such as Prometheus and Grafana to keep track of the health and performance of your homeservers.
+
+- **Implement network policies**: Use Kubernetes network policies to restrict access to your homeservers and databases.
+
+- **Backup your data**: Regularly back up your PostgreSQL database to prevent data loss in case of failures.
+
+### Conclusion: A Secure and Scalable Matrix Deployment
+
+Deploying Matrix Synapse with Kubernetes and configuring it for federation using TLS and well-known delegation is a complex yet rewarding endeavor. By adhering to the steps outlined in this guide, you can create a robust and secure Matrix deployment that leverages the strengths of Kubernetes. For further resources, consider exploring the official Matrix documentation and Kubernetes best practices to deepen your understanding of these technologies. 
+
+Mastering these configurations not only ensures secure and reliable communication in your decentralized applications but also contributes to a more interconnected digital landscape.
+
+---
+
+## 📌 About This Article
+
+Enjoyed this article? Share your thoughts in the comments below. Found it useful? Subscribe for weekly technical deep-dives.
+
+**Source:** [Read the original discussion](https://dev.to/kadet-hub/matrix-synapse-federation-well-known-delegation-and-tls-on-443-15ha)
+
+---
+
+<SocialShare title="Mastering Matrix Synapse Federation: A Deep Dive into Kubernetes and TLS Configuration" slug="mastering-matrix-synapse-federation-a-deep-dive-into-kubernetes-and-tls-configuration" />
+
+---
+
+## 💬 Join the Conversation
+
+Have thoughts on this? Questions or insights to share?
+
+> 💡 **Note:** Sign in with GitHub to leave a comment. It's free and takes 10 seconds.
+
+<GiscusComments />
+
+---
+
+<Newsletter
+  title="🚀 Stay Updated"
+  description="Get weekly insights on technology and innovation delivered to your inbox"
+  buttonText="Subscribe"
+  theme="secondary"
+/>
