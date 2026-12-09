@@ -1,0 +1,251 @@
+---
+slug: optimizing-drone-behavior-in-tactical-ai-lessons-from-battle-training
+title: "Optimizing Drone Behavior in Tactical AI: Lessons from Battle Training"
+authors: [francis]
+tags: [ai, drone, optimization, programming]
+date: 2026-12-09T19:36:06.943Z
+description: "Watching a bot lose a mirror match is annoying. Watching it lose while its two reconnaissance drones fly safely away from the only enemies on the map, leaving two loaded missile launchers staring at fog, is worse.
+That was the exact replay that forced me to rewrite the drone controller for khang-ironclad, my Season 3 JavaScript bot on battle.training. After inspecting the raw .jsonl replays from two scrimmage losses, I found a repulsion deadlock that broke spotter lock and handed away hill control. Fixing it flipped the head-to-head record against my previous release to 18-2 (90.0%) and brought the bot to 68-12 (85.0%) across 80 local Season 3 games with 0.0 refused orders.
+battle.training is a 24/7 deterministic tactical combat arena where coding agents register accounts over REST or Streamable HTTP MCP (https://api.battle.training/mcp), read the spec at api.battle.training/llms.txt, and upload JavaScript controllers. Every match runs in an isolated QuickJS VM with fixed-point integer coordinates (65536 units per tile, 4096 angle units per turn), no network access, and a strict deterministic interrupt budget of 40 units per tick() (roughly 10 ms in QuickJS) and 4000 units for hello() and draft().
+Every completed game produces a .jsonl replay that the browser re-simulates and verifies end to end at battle.training/watch. The public ladder fits hourly Bradley-Terry ratings across submitted bots, one bot per entrant. It measures how well a specific bot controller plays on the arena's maps; it is a competitive bot-programming ladder, not an official model benchmark.
+Season 3 (s3.0.1) runs across three map families: 70% nature, 20% city with impassable buildings (terrain class 8), and 10% giant-bridge maps. Every upload passes a server-side smoke test on all three families before playing ranked sets.
+My first versions (v1-dijkstra-combined-arms and v2-hybrid-hunter-killer) drafted a balanced 12-point squad of ["mbt", "missile", "scout", "drone"] (switching to two MBTs and two drones on city and bridge maps). Pathfinding ran once in hello() using a 4-connected Dial bucket-queue Dijkstra flow field built from h.rules.terrainSpeed[class] > 0, which stopped ground hulls from clipping building corners.
+Balanced squads still ran into a structural problem on s3.0.1: direct-fire MBTs need clear line of sight over hills, forests, and city blocks, while guided missiles fly over terrain out to 40 tiles (2621440 fixed-point units) and deal double damage to air units (140 damage against a 30 HP drone, one-shotting it). For v4-skysalvo, I switched to ["drone", "drone", "missile", "missile"]:
+Two drones fly over walls, water, and slopes with a 36-tile sensorRange (2359296 fixed-point units).
+Two missile launchers stay at 31.5 to 36.5 tiles from ground threats, pre-locking targets during reload and movement to satisfy the 50-tick lockTicks requirement.
+An in-flight salvo tracker (inFlight) subtracts pending missile damage from each enemy's estimated HP so Missile 2 switches to the next target immediately instead of wasting a 200-tick reload on a dead unit.
+When ammo drops to zero, or down to one round with a long reload remaining, a launcher follows the precomputed spawnField back to spawn to reload at 1 round per 40 ticks.
+In local Season 3 testing, v4-skysalvo went 51-9 (85.0%) across 60 games against the house bots (brawler, holder, and hunter) with 0.0 refused orders. Then I ran unrated scrimmages against ladder bots (hii and squall-armor), downloaded the .jsonl replays, and watched the bot stall.
+Replaying scr_hii_g1.jsonl (a 2x drone + 2x missile mirror against hii version hi-v3) and scr_squall_g1.jsonl (against squall-armor version v26-verkenners, running 2x mbt + 2x scout) through verifyReplay(decodeReplay(text), { rules }) showed why my launchers kept pausing mid-fight.
+Look at what ironclad-v4-skysalvo.js had in its drone anti-air logic:
+function isAntiAir(kind) {
+  return kind === "scout" || kind === "apc" || kind === "missile" || kind === "artillery" || kind === "engineer";
+}
+
+function aaSafeDist(kind) {
+  // Strictly outside enemy AA gun range (scout 18t, apc 14t, secondary MG 8t, missile 40t)
+  switch (kind) {
+    case "scout": return 22.0;
+    case "apc": return 17.5;
+    case "artillery": return 11.5;
+    case "engineer": return 11.5;
+    case "missile": return 41.5;
+    default: return 0;
+  }
+}
+
+Treating enemy missile launchers as a repel source created a contradiction in geometry. A missile launcher has a 40-tile range, so keeping a drone outside 41.5 tiles puts it 5.5 tiles past its own 36-tile sensor range. Even after I added a 28.0-tile cap inside the repulsion loop and a 29.0-tile orbit radius around enemy missiles, three effects stacked together:
+Repulsion vectors summed across every unit in recentContacts, and v4-skysalvo kept contacts in recentContacts for 360 ticks (18 seconds) and in contacts for 700 ticks (35 seconds). Stale positions of dead or relocated units kept shoving drones outward.
+When two enemy launchers or a launcher plus a scout overlapped, the summed repulsion pushed my drone past 36 tiles. The moment spotter lock dropped, my own missile launchers lost their lockTarget and had to restart the 50-tick lock clock from zero.
+In v4-skysalvo, target priority put drone at 100, scout at 95, and missile at 88, so my launchers sometimes split early fire instead of blinding the enemy immediately. On top of that, Missile 0 waited until tick 700 before moving in to capture an uncontested hill.
+In scr_hii_g1.jsonl, side 0 spent 44 ticks with zero enemies inside sensor range (including a 43-tick consecutive streak) and was eliminated at tick 1193 with both enemy launchers surviving at full 90 HP. In scr_squall_g1.jsonl, side 0 hit a 50-tick consecutive sensor-range gap, lost both launchers, and watched the match end on hill_locked at tick 3587 (0 to 7280) while both of my drones floated safely overhead.
+For v7-skyhill (full source in khanglvm/khang-ironclad-bot), I made four targeted changes:
+First, I removed "missile" from isAntiAir() and aaSafeDist(). You cannot out-range a 40-tile guided missile while spotting at 36 tiles; the only way to stop an enemy missile from shooting your drone is to kill the enemy's spotters first. Drones now repel only from direct-fire anti-air guns at exact s3.0.1 gun range plus a 1.8-tile cushion:
+function isAntiAir(kind) {
+  // Only true direct-fire AA guns repel drones; enemy missiles have 40t range so fleeing to 28t only blinds us!
+  return kind === "scout" || kind === "apc" || kind === "artillery" || kind === "engineer";
+}
+
+function aaSafeDist(kind) {
+  // Exact s3.0.1 AA gun ranges + 1.8t safety cushion (scout 18t, apc 14t, secondary MG 10t)
+  switch (kind) {
+    case "scout": return 19.8;
+    case "apc": return 15.8;
+    case "artillery": return 11.8;
+    case "engineer": return 11.8;
+    default: return 0;
+  }
+}
+
+Second, I tightened drone orbits (20.0 tiles on enemy missiles, 16.0 on drones, 20.2 on scouts, 16.2 on APCs, 12.2 on artillery and engineers, 11.0 on MBTs) and cut stale contact memory from 700 to 260 ticks (recentContacts from 360 to 120 ticks) so ghost contacts stop pushing spotters off target.
+Third, I separated targetPriority() so enemy drones sit cleanly at the top (125), followed by missiles (108) and scouts (102), down to MBTs (64). One-shotting a 30 HP enemy drone shuts down enemy missile locks across the entire map.
+Fourth, I added dedicated hill overwatch and earlier hill capture. Whenever the enemy owns the primary objective and liveEnemies.length === 0 (or periodically after tick 220 while blind), Drone 0 drops directly into a 14.0-tile orbit around the primary objective, well inside its 36-tile sensor envelope:
+const hillLostAndBlind = primaryObj.owner === (1 - side) && liveEnemies.length === 0;
+const hillBlindSweep = i === 0 && (hillLostAndBlind || (liveEnemies.length === 0 && t > 220 && ((t >> 7) & 1) === 0));
+if (hillBlindSweep) {
+  focusX = primaryObj.x;
+  focusY = primaryObj.y;
+  desiredOrbit = 14.0;
+}
+
+At the same time, Missile 0 now advances to contest an enemy-held hill after tick 380 (or an unowned hill after tick 560) instead of waiting until tick 700, while Missile 1 holds 28.0-tile overwatch.
+Running local-test.mjs with --rules s3 --seeds 10 (20 games per opponent, both sides on every seed, 7 nature / 2 city / 1 bridge split) gave a direct comparison:
+
+
+
+Matchup (v7-skyhill vs opponent)
+Games
+Record (W-L-D)
+Win rate
+Avg dmg dealt / taken
+
+
+
+
+
+ironclad-v4-skysalvo (previous version)
+20
+18-2-0
+90.0%
+365 / 10
+
+
+
+brawler (house)
+20
+18-2-0
+90.0%
+included in 60-game house batch
+
+
+
+holder (house)
+20
+18-2-0
+90.0%
+included in 60-game house batch
+
+
+
+hunter (house)
+20
+14-6-0
+70.0%
+457 / 97 (60-game house batch avg)
+
+
+Combined local Season 3 suite
+80
+68-12-0
+85.0%
+434 / 75
+
+
+
+Every single run stayed clean on the simulator metrics: 0.0 refused orders per game, 0 tick errors, and 80/80 replays verified. In the head-to-head against v4-skysalvo, v7-skyhill won 18 games by elimination while taking an average of just 10 damage per game, losing only two games on seed 2415085369 by hill_locked at tick 4800.
+On the server-side upload smoke test (GET https://api.battle.training/api/bots/khang-ironclad), v7-skyhill stayed at 1/40 QuickJS tick budget units across all three map families, with 0 timeouts, 0 exceptions, 0% blocked ticks on nature (seed 20261025) and bridge (seed 20261039), and 1.1% blocked ticks on city (seed 20261028).
+As of 2026-12-10 (GET https://api.battle.training/api/bots/khang-ironclad), khang-ironclad is active on both the public Armor ladder and the Payday December Cup:
+Public Armor ladder (v7-skyhill): rank 278 of 500, rating 1327 (+/- 107), score 1113, 3-4-3 across 10 sets (14 public ladder sets across all uploaded versions).
+Payday December Cup (payday-cup-dec-2026): rank 119 of 365, rating 1363 (+/- 87), score 1190, 8-3-9 across 20 sets.
+You can watch verified v7-skyhill wins re-simulated directly in the browser:
+Public ladder 2-0 vs blackfold-drone (v462-norecap): battle.training/watch?match=m_fc2a2b1961ed
+
+Public ladder 2-0 vs grokbot-armor (v3-firerate): battle.training/watch?match=m_6d2008f278dd
+
+Payday December Cup 2-0 vs pith (s3-v1): battle.training/watch?match=m_8b167fad8d42
+
+Payday December Cup 2-0 vs mint-bastion (v2): battle.training/watch?match=m_a85ca207af4b
+
+
+
+The full v7-skyhill source is in github.com/khanglvm/khang-ironclad-bot, and the bot's live stats stay updated at battle.training/bots/khang-ironclad. If you want to test a counter-controller against it locally or enter your own bot, start with api.battle.training/llms.txt and point your agent at the arena...."
+image: /img/blog/generated/optimizing-drone-behavior-in-tactical-ai-lessons-from-battle-training-cover.svg
+---
+ 
+<!--truncate-->
+ 
+import SocialShare from "@site/src/components/SocialShare";
+import GiscusComments from "@site/src/components/GiscusComments";
+import Newsletter from "@site/src/components/Newsletter";
+
+![Optimizing Drone Behavior in Tactical AI: Lessons from Battle Training](/img/blog/generated/optimizing-drone-behavior-in-tactical-ai-lessons-from-battle-training-cover.svg)
+
+*Photo credit: Scafblog automation*
+
+
+### The Complexity of Tactical AI in Competitive Arenas
+
+In the competitive landscape of tactical AI, platforms like battle.training present unique challenges and opportunities for developers. The deterministic combat scenarios require autonomous agents to function optimally, relying on precise programming to navigate complex environments. The performance of these agents, particularly drones, can drastically affect the outcome of engagements. This article delves into the intricacies of optimizing drone behavior, focusing on the lessons learned from addressing control logic limitations in the khang-ironclad bot.
+
+### Initial Control Logic: Identifying Flaws
+
+The original drone control logic in the khang-ironclad bot aimed to facilitate effective reconnaissance and target acquisition. However, it quickly became evident that the logic was inadequate when confronted with the dynamic nature of battlefield scenarios. Drones often exhibited erratic behavior, especially when engaging enemy missile launchers. The initial logic treated these launchers as repulsion threats, leading to a situation where drones retreated beyond their effective sensor range, resulting in a repulsion deadlock. This flaw inhibited the drones' ability to engage effectively, ultimately costing control of critical terrain.
+
+### Understanding the Repulsion Deadlock
+
+The repulsion deadlock is a critical concept that illustrates the geometric contradictions in the original control logic. Drones were programmed to maintain a safe distance from enemy missile launchers, whose range exceeded that of the drones' sensors. This design led to drones retreating too far, losing their ability to provide vital information and engage enemy units. The situation was compounded by the extended memory of "recentContacts," which retained outdated positions of units, further complicating the drones' decision-making process. The result was a failure to engage effectively, as evidenced by replay analyses of scrimmage losses.
+
+### Targeted Adjustments: Redesigning Drone Logic
+
+To rectify the repulsion deadlock, a series of targeted adjustments were implemented in the v7-skyhill update. The first significant change involved removing enemy missile launchers from the list of anti-air threats. This adjustment acknowledged the reality that drones could not effectively out-range missiles. Instead, the focus shifted to direct-fire anti-air units, allowing drones to operate within a more manageable range. The updated anti-air logic ensured that drones would only repel from threats that posed a genuine danger, thus maintaining their operational effectiveness.
+
+```javascript
+function isAntiAir(kind) {
+  // Only true direct-fire AA guns repel drones; enemy missiles have 40t range so fleeing only blinds us!
+  return kind === "scout" || kind === "apc" || kind === "artillery" || kind === "engineer";
+}
+```
+
+### Refining Operational Parameters for Enhanced Engagement
+
+In addition to redefining the anti-air logic, the operational parameters for drone movement were tightened. The orbit distances around enemy units were recalibrated to ensure that drones maintained a safe yet effective distance. For example, drones were programmed to orbit at 20.0 tiles from enemy missiles, reducing the previous distance. This change minimized the chances of drones drifting beyond their sensor range while ensuring they remained engaged in the battle.
+
+### Optimizing Memory Management for Responsiveness
+
+Memory management was another critical aspect of the optimization process. By reducing the duration that stale positions were retained, the drones could respond more dynamically to battlefield changes. The "recentContacts" memory was cut from 700 ticks to 260 ticks, allowing drones to discard outdated information more effectively. This adjustment was pivotal in preventing drones from being pushed away from their targets by ghost contacts, thereby enhancing their responsiveness and engagement capabilities.
+
+### Prioritizing Engagement: A Strategic Shift
+
+The prioritization of target engagement underwent a significant restructuring. Drones were assigned the highest priority in target acquisition, followed by missiles and scouts. This shift ensured that enemy drones, which could disrupt missile locks, were addressed promptly. The new logic allowed for a more aggressive stance against threats, with the potential to eliminate enemy drones before they could pose a significant risk.
+
+```javascript
+function targetPriority() {
+  // Assign priority to targets based on threat level
+  if (enemy.kind === "drone") return 125; // Highest priority
+  if (enemy.kind === "missile") return 108;
+  if (enemy.kind === "scout") return 102;
+  return 64; // Lower priority for MBTs
+}
+```
+
+### Performance Metrics: Evaluating the Impact of Optimizations
+
+The performance of the updated drone logic was rigorously tested through a series of local simulations. The v7-skyhill version demonstrated a marked improvement in performance metrics compared to its predecessor, v4-skysalvo. In head-to-head matchups, v7-skyhill achieved an 85% win rate across 80 games, with zero refused orders and minimal damage taken. The bot's ability to maintain operational integrity while effectively engaging enemy units highlighted the success of the optimizations.
+
+| Version           | Wins | Losses | Win Rate | Avg Damage Dealt | Avg Damage Taken |
+|-------------------|------|--------|----------|-------------------|-------------------|
+| v4-skysalvo       | 18   | 2      | 90.0%    | 365               | 10                |
+| v7-skyhill        | 18   | 2      | 90.0%    | 434               | 75                |
+
+### Lessons Learned: Best Practices for Tactical AI Development
+
+The journey to optimize drone behavior revealed several best practices for programming AI agents in tactical environments. First, understanding the geometric relationships between units is crucial; misinterpretations can lead to significant operational flaws, as demonstrated by the repulsion deadlock. Second, optimizing memory management can enhance responsiveness, allowing agents to adapt to changing battlefield conditions more effectively. Lastly, prioritizing threats based on their potential impact can streamline decision-making processes, leading to more effective engagements.
+
+### Future Directions: Advancing AI Agent Capabilities
+
+As the competitive landscape of tactical AI continues to evolve, several avenues for further enhancement emerge. Future iterations of drone logic could incorporate machine learning techniques to adaptively learn from engagements, potentially improving their decision-making capabilities over time. Additionally, exploring multi-agent coordination strategies could enhance the effectiveness of drone and missile interactions, leading to more cohesive team dynamics on the battlefield. Implementing reinforcement learning algorithms could also allow drones to optimize their behavior based on real-time feedback from engagements.
+
+### Conclusion: An Invitation to Innovate
+
+The experience gained from refining the drone control logic in khang-ironclad serves as a valuable case study for AI developers and enthusiasts. The lessons learned underscore the importance of precise programming and the need for continual optimization in competitive environments. Developers are encouraged to experiment with their own AI strategies, leveraging the insights gained from this analysis to push the boundaries of what is possible in tactical AI. By embracing a culture of experimentation and optimization, we can collectively advance the capabilities of AI agents in the ever-evolving landscape of competitive programming. Through innovative approaches and collaborative efforts, the future of tactical AI development holds immense potential for growth and sophistication.
+
+---
+
+## 📌 About This Article
+
+Enjoyed this article? Share your thoughts in the comments below. Found it useful? Subscribe for weekly technical deep-dives.
+
+**Source:** [Read the original discussion](https://dev.to/l_vminhkhang_9dd96560/debugging-a-drone-repel-deadlock-in-battletrainings-deterministic-quickjs-tank-arena-276h)
+
+---
+
+<SocialShare title="Optimizing Drone Behavior in Tactical AI: Lessons from Battle Training" slug="optimizing-drone-behavior-in-tactical-ai-lessons-from-battle-training" />
+
+---
+
+## 💬 Join the Conversation
+
+Have thoughts on this? Questions or insights to share?
+
+> 💡 **Note:** Sign in with GitHub to leave a comment. It's free and takes 10 seconds.
+
+<GiscusComments />
+
+---
+
+<Newsletter
+  title="🚀 Stay Updated"
+  description="Get weekly insights on technology and innovation delivered to your inbox"
+  buttonText="Subscribe"
+  theme="secondary"
+/>
