@@ -1,0 +1,118 @@
+---
+slug: rethinking-cabling-strategies-for-ai-infrastructure-the-20-meter-challenge
+title: "Rethinking Cabling Strategies for AI Infrastructure: The 20-Meter Challenge"
+authors: [francis]
+tags: [ai, infrastructure, cabling, technology]
+date: 2026-12-10T18:14:26.836Z
+description: "There is a number that shows up in almost no AI infrastructure announcement, and it is quietly setting the price of every rack you buy: twenty meters. That is roughly the distance between the outermost compute trays when a scale-up domain spans eight adjacent racks. Inside that distance you want the semantics of shared memory. Outside of it, you get a network. And between copper and optics, at exactly that range, the industry currently has no standard answer — only five competing ones.
+This is not a niche cabling concern. It is the reason Nvidia's Vera Rubin was the first system to ship cableless compute trays, why Microsoft has been stringing hollow-core fiber between its campuses, and why a company is now selling RF over plastic tube as a replacement for copper.
+The old mental model was clean: copper inside the rack, optics between racks. Scale-up meant one enclosure, or at most one tray-to-tray backplane, and copper handled it because the run was under a meter and the signal never had to survive a connector field.
+That model broke when scale-up domains started crossing rack boundaries. Priyank Shukla, director of product management for interface IP at Synopsys, put the arithmetic plainly in a SemiEngineering survey of the problem: connect eight adjacent racks and one compute element must reach another compute element eight racks away, about 20 meters. Same memory semantics, forty times the distance.
+"Use copper when you can, optical when you must" is the mantra usually attributed to Nvidia. The trouble is that at 20 meters, "can" and "must" overlap. Copper at 224 Gbps per lane runs into skin effect: the current crowds to the surface of the conductor, attenuation climbs, and the cable has to get fatter and the SerDes has to push harder. Push harder means more power per link, and a rack full of links at 20 meters turns into a power budget line item that competes with the GPUs.
+Optics solve the distance and create three new problems: cost per link, tolerance during installation, and reliability of a connector that a technician has to clean correctly in a hot aisle.
+Copper, in three grades. L.K. Bhupathi of Credo separates them usefully. Passive copper cable is the baseline. ACC — active copper cable — adds an analog chip that boosts the analog waveform without full recovery; it buys reach cheaply. AEC — active electrical cable — puts a sizable chip at the end that recovers the signal into digital form and runs DSP, which is how you get many meters. AEC is the most reliable of the three and the bulkiest, and it is unidirectional, so if it replaces a bidirectional cable you need two.
+Multicore fiber. Nineteen cores inside the same 125-micron cladding as a single standard fiber. Bell Labs patented the idea in the early 1970s; what changed is that commercializing it finally became interesting. The catch is the operating point: multicore deployments today typically run around 1 to 2 Gbps per core over 10 to 50 meters. Badri Gomatam of STL calls this "slow and wide," as opposed to the "fast and narrow" architecture of co-packaged optics. You trade per-lane speed for lane count and for the ability to reuse existing installation tooling.
+The engineering constraint is crosstalk. The cores are adjacent; there is no shield between them. "You go as far as the crosstalk will take you," Gomatam says. One mitigation is to engineer the mode field diameter so the light stays confined. Another is to run different wavelengths on different cores, since light at different wavelengths does not interfere — though first-generation multicore runs a single wavelength. And as of this writing, nobody has shipped multicore in production volume.
+Hollow-core fiber. Light travels 30% to 50% faster in air than in glass, with lower attenuation, so you need amplification less often. This matters for scale-across — linking buildings, not racks — and it is expensive and fiddly to handle. Microsoft has adopted it for campus interconnection, which is the strongest production signal anyone has.
+Neither copper nor optical: RF over plastic. Point2's eTubes are shielded plastic waveguides with an antenna at each end; the RF never reaches open air, so interference in both directions is a non-issue. The transceivers are 55nm silicon-germanium on 12-inch wafers with standard packaging, no 3D stacking. David Kuo of Point2 lists the trade: plastic is roughly ten times cheaper than copper, five times lighter, supports ten times the copper reach, and does not suffer skin effect — the same waveguide carries 1, 224 or 448 Gbps without changing the part. Installation tolerance is around ±0.2 mm, versus 50 microns for optics and nanometer-scale alignment for co-packaged optics. It ships in OSFP format so it can be treated as an optical pluggable at the faceplate.
+Micro-emitters. Arrays of microLEDs, one fiber per emitter: thousands of single-mode fibers, which Kopin's Michael Murray points out bundle into a cable only an inch or two in diameter. LEDs are slow, which is why the count is so high — this is wide-and-slow taken to its limit. microVCSELs get the same bandwidth with roughly one-twentieth the fibers, about 50 instead of 1,000, because a laser modulates faster than an LED. Both approaches give you per-fiber redundancy: kill one emitter and you swap in a spare, unlike silicon photonics where a single failed laser takes out eight lanes at once. Polar Light Technologies grows its emitters as six-sided pyramids so the quantum wells sit on the facets, which reduces the piezoelectric field that otherwise slows turn-on and turn-off.
+For scale: a single strand of single-mode fiber supports 3.2 Tbps. Multimode tops out around 100 Gbps, which is why it survives only where VCSEL economics and forgiving alignment matter more than reach.
+Vera Rubin's cableless tray deserves separate attention because it attacks a different term in the cost equation: labor and yield. Instead of hand-routing signal cables and coolant hoses, the tray's connections blind-mate when the board is plugged in. Assembly time drops from two or three hours to five minutes or less, board yield improves, and hot-swap maintenance stops being a two-person job.
+Note what the cableless tray does not do. It does not replace scale-up copper. PCB traces and the backplane cannot deliver the required performance and reach, so Vera Rubin still uses conventional bidirectional copper for scale-up. The tray removes the hand-built harness, not the physics.
+Three practical consequences, none of them about peak FLOPS.
+First, treat the scale-up domain diameter as a first-class spec, in meters. Ask your vendor for the maximum span at which the domain still presents shared memory semantics, and compare that to your rack pitch and aisle width. A 192-accelerator domain that only works at 3 meters is a different product from one that works at 20.
+Second, cost the link, not the card. AEC versus optics at the same reach differs in power per lane, in whether you need a return cable, in whether the connector survives a maintenance cycle, and in whether your technicians can terminate it. The cheapest per-link answer at 2 meters is rarely the answer at 20.
+Third, expect the middle reach to stay contested for years. Every candidate here has an adoption problem that is not technical: installers and their tooling are trained on 125-micron fiber, and the industry is conservative enough to patch an existing technology rather than adopt a better new one. Steven Woo of Rambus frames the hurdle precisely — a newcomer must be better in some dimension such as power or speed, but it cannot be worse in cost or reliability, and cost requires volume, which requires adoption. That is the chicken-and-egg that hollow-core and multicore are both stuck inside.
+The uncomfortable conclusion: for the next two hardware generations, the effective size of your training cluster will be set less by how many accelerators you can buy and more by how far you can carry a signal at a power level your building can cool. The 20-meter problem is now an architecture problem, and it is being solved one connector at a time...."
+image: /img/blog/generated/rethinking-cabling-strategies-for-ai-infrastructure-the-20-meter-challenge-cover.svg
+---
+ 
+<!--truncate-->
+ 
+import SocialShare from "@site/src/components/SocialShare";
+import GiscusComments from "@site/src/components/GiscusComments";
+import Newsletter from "@site/src/components/Newsletter";
+
+![Rethinking Cabling Strategies for AI Infrastructure: The 20-Meter Challenge](/img/blog/generated/rethinking-cabling-strategies-for-ai-infrastructure-the-20-meter-challenge-cover.svg)
+
+*Photo credit: Scafblog automation*
+
+
+### The 20-Meter Threshold in AI Architecture
+
+The 20-meter distance has become a pivotal concern in AI infrastructure, particularly as systems scale across multiple racks. This distance marks the boundary between shared memory semantics and traditional network communication protocols. When compute elements are within this distance, they can leverage shared memory, facilitating rapid data access and minimizing latency. Conversely, exceeding this distance necessitates a shift to networking, which introduces additional latency and complexity. Understanding this transition is essential for engineers tasked with designing high-performance AI systems capable of meeting increasing computational demands.
+
+### Historical Context of Cabling Technologies
+
+Cabling technologies have historically evolved to meet the needs of data transfer within confined spaces, such as single racks or closely positioned racks. Initially, copper cabling dominated these environments due to its affordability and ease of installation. However, as AI workloads have expanded and the interconnectivity of compute elements has become more critical, the limitations of copper cabling have surfaced. The industry's shift towards optical solutions and more advanced cabling technologies reflects a necessary reevaluation of infrastructure strategies to accommodate the evolving demands of AI systems.
+
+### Signal Integrity Challenges at 20 Meters
+
+The 20-meter distance introduces significant challenges related to signal integrity, particularly when utilizing copper cabling. At high data rates, such as 224 Gbps, copper experiences the skin effect, where current predominantly flows along the conductor's surface. This phenomenon leads to increased attenuation and reduced performance, necessitating thicker cables and higher power consumption, which can strain the overall power budget of the rack. In contrast, optical cabling mitigates signal degradation over longer distances, but it presents new challenges regarding installation, maintenance, and connector reliability.
+
+### Comparative Analysis of Cabling Technologies
+
+Selecting the appropriate cabling technology for AI infrastructure involves a nuanced evaluation of the pros and cons of copper, optical, and emerging solutions. Copper cabling remains cost-effective and widely understood but struggles with distance and power efficiency at the 20-meter threshold. Active copper cables (ACC) and active electrical cables (AEC) enhance standard copper performance, with AEC providing the highest reliability but at the expense of increased bulk and complexity.
+
+Optical solutions, including single-mode and multimode fibers, offer superior performance over longer distances but come with higher costs and installation challenges. Emerging technologies like multicore fiber and hollow-core fiber present intriguing possibilities. Multicore fiber allows multiple data channels within a single cladding, though concerns over crosstalk remain. Hollow-core fiber, which utilizes air as the transmission medium, promises lower attenuation and higher speeds but is still in the early stages of commercial adoption.
+
+### Cost Implications of Cabling Solutions
+
+When evaluating cabling technologies, it is crucial to consider the total cost of ownership, which includes not only the initial purchase price but also power consumption, installation complexity, and maintenance requirements. For instance, while AEC may offer superior reliability and performance at longer distances, the cost implications must be carefully weighed against specific performance needs. Additionally, the installation and maintenance costs associated with optical solutions can be significantly higher due to the precision required in handling and terminating fiber optic cables.
+
+### Real-World Case Studies: Innovative Solutions
+
+Several organizations have begun to tackle the 20-meter challenge through innovative implementations. Nvidia's Vera Rubin system exemplifies a forward-thinking approach by utilizing cableless compute trays, which eliminate the need for traditional cabling within the rack. This design not only reduces assembly time but also enhances maintenance efficiency, allowing for quicker repairs and component swaps. 
+
+Microsoft has adopted hollow-core fiber for interconnecting its campuses, showcasing the practical benefits of this technology in real-world applications. Another notable example is Point2's eTubes, which employ RF over plastic waveguides to achieve significant reach without the drawbacks of traditional copper or optical solutions. These waveguides are lightweight, cost-effective, and easy to install, making them an attractive option for modern AI infrastructure.
+
+### Future Trends in Cabling Technology
+
+As AI infrastructure continues to evolve, the future of cabling technology is likely to be characterized by ongoing innovation and competition among various solutions. The industry is expected to see a gradual shift towards more sophisticated optical technologies, including co-packaged optics and advanced multicore solutions. These developments aim to strike a balance between cost, performance, and installation complexity, enabling more scalable and efficient AI deployments.
+
+Moreover, integrating machine learning algorithms for predictive maintenance and performance optimization in cabling systems could significantly enhance reliability and efficiency. As these technologies mature, they will play a critical role in shaping the next generation of AI infrastructure.
+
+### Practical Recommendations for Infrastructure Planning
+
+For engineers and decision-makers navigating the 20-meter challenge, several practical recommendations can guide infrastructure planning. First, it is essential to treat the scale-up domain diameter as a primary specification, ensuring that the chosen cabling solution can maintain shared memory semantics over the required distance. 
+
+Second, when evaluating cabling options, consider the total cost of ownership, including power consumption, installation complexity, and maintenance requirements. AEC may provide enhanced reliability at longer distances, but the cost implications must be carefully assessed against performance needs.
+
+Lastly, anticipate that the landscape of cabling technologies will remain competitive for the foreseeable future. Each solution will face adoption hurdles, and organizations should remain open to experimenting with new technologies while maintaining a robust understanding of their existing infrastructure.
+
+### Conclusion: The Architectural Implications of the 20-Meter Problem
+
+The 20-meter challenge in AI infrastructure transcends mere cabling concerns; it represents a fundamental shift in how we approach system architecture. As AI systems scale, the implications of this distance will dictate not only the choice of cabling technology but also the overall performance and efficiency of the system. By understanding the technical nuances and actively engaging with emerging solutions, engineers can better prepare for the demands of future AI deployments, ensuring that their infrastructure remains robust and competitive in an increasingly data-driven world. 
+
+In summary, addressing the 20-meter challenge is not just about selecting the right cabling technology; it is about rethinking our architectural strategies to ensure that they align with the evolving landscape of AI infrastructure.
+
+---
+
+## 📌 About This Article
+
+Enjoyed this article? Share your thoughts in the comments below. Found it useful? Subscribe for weekly technical deep-dives.
+
+**Source:** [Read the original discussion](https://dev.to/iiruchating/the-20-meter-problem-why-your-scale-up-domain-is-now-a-cabling-project-112g)
+
+---
+
+<SocialShare title="Rethinking Cabling Strategies for AI Infrastructure: The 20-Meter Challenge" slug="rethinking-cabling-strategies-for-ai-infrastructure-the-20-meter-challenge" />
+
+---
+
+## 💬 Join the Conversation
+
+Have thoughts on this? Questions or insights to share?
+
+> 💡 **Note:** Sign in with GitHub to leave a comment. It's free and takes 10 seconds.
+
+<GiscusComments />
+
+---
+
+<Newsletter
+  title="🚀 Stay Updated"
+  description="Get weekly insights on technology and innovation delivered to your inbox"
+  buttonText="Subscribe"
+  theme="secondary"
+/>
