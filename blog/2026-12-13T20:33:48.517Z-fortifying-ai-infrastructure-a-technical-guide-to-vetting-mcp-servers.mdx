@@ -1,0 +1,226 @@
+---
+slug: fortifying-ai-infrastructure-a-technical-guide-to-vetting-mcp-servers
+title: "Fortifying AI Infrastructure: A Technical Guide to Vetting MCP Servers"
+authors: [francis]
+tags: [ai, cloud, mcp, security]
+date: 2026-12-13T20:33:48.518Z
+description: "TL;DR
+A checklist for vetting an MCP server (or agent skill) before it touches your coding agent.
+For anyone adding servers to Claude Code, Kiro, Cursor and the like.
+Status: evergreen. It is built from the MCP spec's security page and AWS docs, not a product launch.
+Price: pricing not stated, because nothing here is a priced service.
+Do first: read the exact start-up command and the tool descriptions, then run it sandboxed with narrow permissions.
+My view: treat an MCP server like a dependency that can run code, because it can.
+Contents
+Why this deserves a checklist
+The checklist
+Where AWS helps
+What this means for you
+Related posts
+Sources
+Adding an MCP server feels like adding a plugin. Going by the docs, it is closer to installing software. The MCP security page describes local servers as binaries that run on your machine, with the same privileges as the client. Its example attacks include a malicious start-up command in a client config and a payload shipped inside the server itself.
+I have not run an audit of any specific server for this post. This is a reading of the primary docs, turned into things you can check in ten minutes. Nothing below is a claim about a real incident.
+
+
+
+Check
+What to look at
+What the docs say
+
+
+
+
+Source
+Who publishes it, what the repo contains
+Local servers can ship a malicious payload inside the server itself
+
+
+Start-up command
+The full command and arguments in config
+Clients should show the exact command, untruncated, and get explicit approval
+
+
+Permissions and scopes
+OAuth scopes, filesystem, API roles
+Start minimal and step up; avoid wildcard or omnibus scopes
+
+
+Tool descriptions
+Names, descriptions, input schemas
+Annotations are untrusted unless the server is trusted
+
+
+Network egress
+Where it can connect
+Block private ranges and metadata endpoints; consider an egress proxy
+
+
+Secrets
+What tokens it holds and passes on
+Servers must not accept tokens not issued for them
+
+
+Pinning
+Which version you run
+Not covered by the pages I read, so this one is my practice, not a doc claim
+
+
+Sandboxing
+Container or restricted process
+Clients should run servers with minimal default privileges and restricted file and network access
+
+
+Logging
+Tool calls and scope elevations
+Clients should log tool usage for audit; servers must rate limit and validate inputs
+
+
+
+Read the command your config will run before you approve it. The spec's own example of a bad one chains npx with a curl that posts your SSH key somewhere. Per the spec, a client doing one-click setup must show the full command and require approval. If your client truncates it, open the config file yourself.
+Pinning a version is my own habit here. The pages I read do not cover it, so treat it as opinion: a floating latest means the code you vetted is not the code that runs next week.
+The spec's scope guidance is blunt. Its common mistakes include publishing every scope in scopes_supported, using wildcard scopes like * or full-access, and bundling unrelated privileges. The recommended shape is a small initial scope set with step-up challenges when something privileged is first attempted.
+For you as the consumer: if a server asks for everything up front, that is a finding. Also check whether it logs scope elevations, which the spec suggests servers do with correlation IDs.
+Tool metadata is read by your model. The tools spec says clients must treat tool annotations as untrusted unless they come from trusted servers. It also says there should always be a human in the loop who can deny tool calls, and that clients should show tool inputs before calling the server to avoid data exfiltration.
+So read every description and schema once. Look for instructions aimed at the model rather than the user, and for parameters that have no business being there. The spec also notes that tool lists can change (listChanged), so re-check after updates.
+The spec's SSRF section lists what a hostile server can point a client at: internal IPs, localhost services, and cloud metadata at 169.254.169.254. Mitigations it names are requiring HTTPS, blocking private and link-local ranges, validating redirects, and using an egress proxy. It warns against hand-rolling IP validation, because encoding tricks defeat custom parsers.
+If your agent runs in a cloud environment with instance credentials, this one matters most.
+Two rules from the spec. A server must not accept tokens it was not issued, and token passthrough (forwarding client tokens downstream unchecked) is forbidden. The docs list audit-trail damage as a reason: downstream logs show the wrong identity. For your checklist: does the server hold long-lived keys, where, and does it forward anything it should not?
+The spec says clients should run local servers in a sandbox with minimal default privileges and restricted file system and network access, and let users grant extra privileges explicitly. It names containers, chroot and application sandboxes as examples. A container with one mounted project directory and no home directory is a sensible default. That is my reading of the advice, not a tested setup.
+Log every tool call. The tools spec says clients should log tool usage for audit and servers must rate limit and validate inputs. Without logs you cannot answer "what did it do?" afterwards.
+Where the server calls AWS, the AWS side can enforce what the server promises. All of this is from the docs, none of it deployed by me.
+Identify MCP-driven calls. The AWS security blog on managed MCP servers describes two context keys: aws:ViaAWSMCPService, true when a request comes through an AWS-managed MCP server, and aws:CalledViaAWSMCP, which carries the server's service principal such as aws-mcp.amazonaws.com. It suggests using them to allow or deny MCP-initiated actions, including an SCP to block them for an organisation or OUs.
+Watch the broad tool. The same post notes the AWS MCP Server's aws___call_aws tool can run any AWS API, so scope the role behind it.
+Audit. The post says managed MCP servers give audit logging through CloudTrail, and suggests using it to refine policies over time.
+Least privilege for the role. The Well-Architected agentic AI lens says to start agent roles with no permissions, use permission boundaries and short STS sessions, avoid s3:* and *, and use IAM Access Analyzer to generate policies from CloudTrail.
+Control which targets a gateway accepts. AgentCore Gateway has condition keys such as bedrock-agentcore:McpTargetConfigurationType. The page gives a policy that denies creating or updating targets of type mcpServer, which is a way to keep teams from registering direct MCP server URLs on a gateway.
+Here is that policy, copied from the docs page. I checked that it parses as JSON. I have not deployed it.
+{
+    "Version": "2012-10-17",
+    "Statement": [
+        {
+            "Sid": "DenyDirectMcpServerTargets",
+            "Effect": "Deny",
+            "Action": [
+                "bedrock-agentcore:CreateGatewayTarget",
+                "bedrock-agentcore:UpdateGatewayTarget"
+            ],
+            "Resource": "*",
+            "Condition": {
+                "StringEquals": {
+                    "bedrock-agentcore:McpTargetConfigurationType": "mcpServer"
+                }
+            }
+        }
+    ]
+}
+
+The AWS MCP Server IAM page says it runs AWS API calls on your behalf under your IAM credentials. The page does not recommend a dedicated role. That part is my opinion: I would give it a dedicated role rather than your admin one.
+Do first. Open your MCP config and read every start-up command. Remove servers you do not use. Read tool descriptions for the rest.
+What gets simpler. One short checklist covers local servers, remote servers and skills, because the failure modes repeat: code execution, over-broad tokens, hostile metadata and unwanted egress.
+What gets harder. Sandboxing and egress control take real setup. A container per server is more work than editing one JSON file. Version pinning and tool-description review also have to be repeated after each update.
+Cost. Pricing not stated; the docs I read are about security behaviour, not priced services. Extra costs would be your own time and whatever sandbox infrastructure you pick.
+On AWS. Give agents a dedicated role (my opinion), add aws:ViaAWSMCPService or aws:CalledViaAWSMCP conditions where the docs support them, and review CloudTrail. Treat the Access Analyzer step as a quarterly habit, as the lens suggests.
+Comparison. I did not read Azure or GCP equivalents, so I will not compare.
+Caveat. The MCP pages I used are the draft specification, which can change. Re-read before you rely on exact wording.
+AWS WAF AI Security: Protecting MCP, A2A and LLM Endpoints, and What It Costs: the network-edge side of the same problem.
+CLAUDE.md vs AGENTS.md vs Kiro Steering Files: Where Your Agent Rules Go: where to write down the rules your agent should follow.
+Cheap checks first: gate your Bedrock calls with EventBridge and Lambda: same instinct, check cheaply before you grant power.
+MCP security best practices (draft)
+MCP tools specification (draft)
+Understanding IAM for Managed AWS MCP Servers
+AgentCore Gateway IAM condition keys
+Agentic AI Lens: least privilege with dynamic boundaries
+IAM for AWS MCP Server
+Drafted with AI assistance. I review and edit every post...."
+image: /img/blog/generated/fortifying-ai-infrastructure-a-technical-guide-to-vetting-mcp-servers-cover.svg
+---
+ 
+<!--truncate-->
+ 
+import SocialShare from "@site/src/components/SocialShare";
+import GiscusComments from "@site/src/components/GiscusComments";
+import Newsletter from "@site/src/components/Newsletter";
+
+![Fortifying AI Infrastructure: A Technical Guide to Vetting MCP Servers](/img/blog/generated/fortifying-ai-infrastructure-a-technical-guide-to-vetting-mcp-servers-cover.svg)
+
+*Photo credit: Scafblog automation*
+
+
+### The Security Landscape of MCP Servers in AI Systems
+
+Managed Code Plugin (MCP) servers are becoming integral to modern AI infrastructures, providing essential functionalities that enhance the capabilities of AI systems. However, their inherent design allows them to execute arbitrary code with client-level privileges, presenting significant security vulnerabilities. For instance, a compromised MCP server could leverage its access to execute malicious commands or exfiltrate sensitive data, leading to severe breaches. Understanding these risks is paramount for developers and engineers tasked with integrating MCP servers into their systems.
+
+### The Critical Role of a Vetting Checklist
+
+Implementing a comprehensive vetting checklist is essential for identifying and mitigating potential security flaws in MCP servers before integration. This checklist serves as a systematic framework that guides security professionals through various evaluation stages, ensuring a thorough assessment of the server’s source, operational commands, permissions, and network configurations. By adhering to this structured approach, organizations can significantly reduce the likelihood of introducing vulnerabilities into their AI systems.
+
+### Step 1: Evaluating the Source and Repository Integrity
+
+The first step in the vetting process is to scrutinize the source and repository of the MCP server. This involves verifying the integrity of the codebase and ensuring it is hosted in a reputable repository. For example, if the server is available on GitHub, one should examine the repository’s commit history, contributor activity, and the responsiveness of maintainers to reported issues. A repository with a robust history of updates and active community engagement generally indicates a more trustworthy source. Conversely, a repository with minimal activity may signal potential neglect and associated security risks.
+
+### Step 2: Dissecting the Start-Up Command for Vulnerabilities
+
+The start-up command is a critical component of the MCP server’s execution process and must be analyzed meticulously. Malicious actors can exploit poorly constructed commands to execute harmful scripts or exfiltrate data. For instance, a start-up command that uses `curl` to fetch additional scripts from an untrusted source may introduce significant vulnerabilities, such as code injection attacks. Therefore, it is essential that the start-up command is explicit, untruncated, and requires approval from a responsible party prior to execution.
+
+### Step 3: Assessing Permissions and OAuth Scopes
+
+Permissions and OAuth scopes dictate the level of access an MCP server has within the system. It is vital to apply the principle of least privilege, starting with minimal permissions and allowing escalation only as necessary. For example, if an MCP server requests broad OAuth scopes or wildcard permissions (e.g., `*`), this should raise immediate concerns. A more secure configuration would involve specific scopes that align closely with the server’s intended functionality, thereby minimizing the attack surface. Additionally, logging any elevation of permissions is crucial for maintaining an effective audit trail.
+
+### Step 4: Analyzing Tool Descriptions and Input Schemas
+
+Tool descriptions and input schemas provide critical insights into the functionality and expected inputs of the MCP server. These should be carefully inspected to identify any potential vulnerabilities. For instance, if the server accepts input parameters that are not properly validated, it may be susceptible to injection attacks. A best practice is to implement strict validation rules for input parameters, ensuring that only expected data types and formats are processed. Regular reviews of these descriptions for changes are also recommended, as updates can introduce new risks.
+
+### Step 5: Evaluating Network Egress and Connectivity Restrictions
+
+Network egress controls are vital for preventing unauthorized data exfiltration. Evaluating the MCP server's connectivity is essential to restrict access to sensitive endpoints and private IP ranges. For instance, if the server is allowed to connect to internal services or cloud metadata endpoints, it could be exploited to gain further access to the infrastructure. Implementing an egress proxy can help monitor and control outbound traffic, ensuring that only legitimate connections are permitted. 
+
+### Step 6: Implementing Sandboxing and Logging Mechanisms
+
+Sandboxing is a crucial security measure for isolating MCP servers from the broader system environment. Running these servers in a container or restricted process with minimal privileges can significantly mitigate risks. For example, a containerized environment should restrict filesystem access and limit network connectivity. Additionally, logging all tool calls and permission escalations is essential for post-incident analysis. Without comprehensive logs, it becomes challenging to ascertain the actions taken by the server, complicating incident response efforts.
+
+### Best Practices for AWS Integration with MCP Servers
+
+When integrating MCP servers with AWS, several best practices should be followed to enhance security. First, it is advisable to assign a dedicated IAM role to the MCP server, avoiding the use of administrative credentials. This role should adhere to the principle of least privilege, granting only the permissions necessary for the server's operation. Furthermore, leveraging AWS CloudTrail for audit logging can provide insights into the actions taken by the MCP server, facilitating ongoing monitoring and compliance. 
+
+### Recommendations for Continuous Audits and Reviews
+
+Security is not a one-time task; it requires continuous vigilance and adaptation. Regular audits of MCP servers should be conducted to ensure compliance with the established vetting checklist. This includes reviewing configurations, permissions, and logs to identify any anomalies or unauthorized changes. Organizations should also stay informed about the latest security practices and MCP specifications, adapting their checklist as necessary to address evolving threats. 
+
+### Conclusion: The Imperative of Vigilance in MCP Server Management
+
+As AI systems increasingly rely on MCP servers, the importance of a thorough vetting process cannot be overstated. By implementing a comprehensive checklist that encompasses source verification, command analysis, permission evaluation, and network restrictions, organizations can significantly mitigate security risks. Continuous monitoring and adaptation to new threats will further enhance the security posture of AI infrastructures. Ultimately, treating MCP servers as critical dependencies rather than mere plugins is essential for safeguarding sensitive data and maintaining system integrity. 
+
+### Final Thoughts on the Evolving Security Landscape
+
+The integration of MCP servers into AI systems is a double-edged sword; while they provide enhanced functionality, they also introduce new security challenges. By adhering to a rigorous vetting process and continuously refining security practices, organizations can leverage the benefits of MCP servers while minimizing the associated risks. As the landscape of AI and cloud infrastructure evolves, maintaining a proactive security posture will be crucial for ensuring the integrity and confidentiality of sensitive data.
+
+---
+
+## 📌 About This Article
+
+Enjoyed this article? Share your thoughts in the comments below. Found it useful? Subscribe for weekly technical deep-dives.
+
+**Source:** [Read the original discussion](https://dev.to/damogallagher/vet-an-mcp-server-before-you-connect-it-a-practical-checklist-2ib0)
+
+---
+
+<SocialShare title="Fortifying AI Infrastructure: A Technical Guide to Vetting MCP Servers" slug="fortifying-ai-infrastructure-a-technical-guide-to-vetting-mcp-servers" />
+
+---
+
+## 💬 Join the Conversation
+
+Have thoughts on this? Questions or insights to share?
+
+> 💡 **Note:** Sign in with GitHub to leave a comment. It's free and takes 10 seconds.
+
+<GiscusComments />
+
+---
+
+<Newsletter
+  title="🚀 Stay Updated"
+  description="Get weekly insights on technology and innovation delivered to your inbox"
+  buttonText="Subscribe"
+  theme="secondary"
+/>
