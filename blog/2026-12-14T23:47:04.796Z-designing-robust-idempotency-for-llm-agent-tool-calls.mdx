@@ -1,0 +1,430 @@
+---
+slug: designing-robust-idempotency-for-llm-agent-tool-calls
+title: "Designing Robust Idempotency for LLM Agent Tool Calls"
+authors: [francis]
+tags: [ai, distributed, idempotency, llm]
+date: 2026-12-14T23:47:04.797Z
+description: "An LLM agent is a retry machine with opinions. The framework retries on timeouts, the model retries when a tool result looks wrong, the orchestrator replays the run after a crash, and a human clicks "regenerate." Every one of those paths can re-issue a tool call. If the tool has a side effect, you now have a distributed-systems problem wearing an AI costume.
+This article is about the part that tends to get skipped in agent demos: making tool calls safe to repeat. It covers where duplicate calls come from, why the usual idempotency-key advice needs two adjustments for LLM callers, a small runnable implementation, and the cases where no amount of cleverness helps and you should stop and ask a human.
+The code below was run locally, and the outputs shown are from that run. Nothing here is a claim about a specific vendor's framework behavior; where I describe how frameworks usually behave I say so as a general pattern you should verify in your own stack.
+Before designing anything, list the sources. There are at least five, and they fail differently.
+
+
+
+Source
+What repeats
+Arguments identical?
+
+
+
+
+Transport retry (HTTP client, SDK)
+Same request after timeout or 5xx
+Yes
+
+
+Orchestrator replay after crash
+Step re-executed from last checkpoint
+Usually
+
+
+Model re-plans after a confusing result
+A new tool call for the same intent
+
+No, often rephrased
+
+
+Parallel tool calls
+Two calls in one turn that overlap
+Sometimes
+
+
+Human regenerate or resume
+Whole turn re-run
+Not guaranteed
+
+
+
+Classic idempotency work covers rows one and two. Rows three to five are what is new with LLM callers: the caller is nondeterministic, so "same request" is not a byte-level property anymore. The model may send "$25.00" the first time and 25 the second, or lowercase an ID. A key derived from raw argument bytes will treat these as different operations and happily refund twice.
+Model        Orchestrator        Intent ledger        Payment API
+  |  refund(A-1001, $25) |                  |                 |
+  |--------------------->| begin(key)       |                 |
+  |                      |----------------->| new             |
+  |                      | refund + Idempotency-Key: key      |
+  |                      |----------------------------------->|
+  |                      |<-----------------------------------| success
+  |                      X  process dies before commit         |
+  |                      |                  | (row = pending) |
+  |  refund(a-1001, 25)  |  (resume)        |                 |
+  |--------------------->| begin(key)       |                 |
+  |                      |----------------->| pending         |
+  |                      | refund + same key                  |
+  |                      |----------------------------------->|
+  |                      |<-----------------------------------| original result
+  |                      | commit(key, result)                |
+  |                      |----------------->| done            |
+
+The dangerous window is between the side effect and the durable record of it. Every design below is about shrinking that window or making it harmless.
+Two things go into the key besides the tool name:
+A canonicalized form of the arguments. Normalize types, units, case, and whitespace. For money, convert to integer minor units. For identifiers, apply the normalization your system treats as equal.
+A logical step identifier that is stable across replays. This is the subtle one. If you use "loop iteration number" and the model takes a different path on replay, the same intent gets a different step number. Use an identifier from your plan or workflow definition (for example, "issue_refund" within a given case), not a counter that depends on the model's path.
+Why include the step at all? Because without it, a legitimate second refund of the same amount on the same order, after a partial return, would be silently swallowed. Keys that are too coarse cause a different bug: lost legitimate actions, which are harder to notice than duplicates because nothing errors.
+Writing the result after the call is not enough, because the crash window above leaves you with no record. Write intent first, result second. On resume, a pending row means "I may or may not have done this."
+What you do with pending depends entirely on the downstream system:
+Provider supports idempotency keys: forward your key and retry. The provider's store resolves the ambiguity.
+Provider does not: you cannot safely retry. Look up the effect by a natural key if one exists (for example, search refunds by order), or escalate to a human. Guessing here is how duplicate payments happen.
+This is deliberately small: an in-memory SQLite ledger and a fake provider that dedupes only when given a key. It is a teaching model, not a production library; a real version needs a durable store, TTLs, and per-tenant scoping.
+import hashlib, json, sqlite3, random
+
+# ---- A fake downstream payment API that is idempotent only if the caller supplies a key.
+class PaymentAPI:
+    def __init__(self):
+        self.charges = []            # real side effects
+        self.seen_keys = {}          # provider-side idempotency store
+    def refund(self, order_id, cents, idem_key=None):
+        if idem_key and idem_key in self.seen_keys:
+            return self.seen_keys[idem_key]
+        self.charges.append((order_id, -cents))
+        res = {"refund_id": f"rf_{len(self.charges)}", "order_id": order_id, "cents": cents}
+        if idem_key:
+            self.seen_keys[idem_key] = res
+        return res
+
+def canonical(args):
+    """Normalize what the model sent so equivalent calls hash equally."""
+    norm = {}
+    for k, v in args.items():
+        if isinstance(v, str):
+            v = v.strip()
+            if k.endswith("_id"): v = v.upper()
+        if k == "amount" and isinstance(v, str):
+            v = round(float(v.replace("$", "")) * 100); k = "cents"
+        if k == "amount": v = round(v * 100); k = "cents"
+        norm[k] = v
+    return json.dumps(norm, sort_keys=True, separators=(",", ":"))
+
+def intent_key(run_id, logical_step, tool, args):
+    raw = f"{run_id}|{logical_step}|{tool}|{canonical(args)}"
+    return hashlib.sha256(raw.encode()).hexdigest()[:24]
+
+# ---- Ledger: write intent BEFORE the effect, result AFTER.
+class Ledger:
+    def __init__(self):
+        self.db = sqlite3.connect(":memory:")
+        self.db.execute("create table l(k text primary key, state text, result text)")
+    def begin(self, k):
+        try:
+            self.db.execute("insert into l values(?, 'pending', null)", (k,)); self.db.commit()
+            return "new"
+        except sqlite3.IntegrityError:
+            s, r = self.db.execute("select state,result from l where k=?", (k,)).fetchone()
+            return s if s == "pending" else ("done", json.loads(r))
+    def commit(self, k, result):
+        self.db.execute("update l set state='done', result=? where k=?", (json.dumps(result), k)); self.db.commit()
+
+class Crash(Exception): pass
+
+def run_tool(ledger, api, run_id, step, args, crash_after_effect=False, forward_key=True):
+    k = intent_key(run_id, step, "refund", args)
+    st = ledger.begin(k)
+    if isinstance(st, tuple):
+        return {"replayed": True, **st[1]}
+    if st == "pending":
+        # Previous attempt died mid-flight. Safe ONLY because the provider dedupes on k.
+        if not forward_key:
+            raise RuntimeError("ambiguous: pending intent and provider has no idempotency")
+    a = json.loads(canonical(args))
+    res = api.refund(a["order_id"], a["cents"], idem_key=k if forward_key else None)
+    if crash_after_effect:
+        raise Crash("process died after the refund, before ledger commit")
+    ledger.commit(k, res)
+    return res
+
+from agent_tools import *
+
+print("== 1. Naive: framework retries a tool call after a timeout (no key)")
+api = PaymentAPI()
+for attempt in range(3):   # client timed out twice although server succeeded
+    api.refund("A-1001", 2500)
+print("refunds issued:", len(api.charges), "(wanted 1)")
+
+print("\n== 2. Same logical call, model rephrases arguments across retries")
+args_variants = [
+    {"order_id": "a-1001", "amount": "$25.00"},
+    {"order_id": " A-1001 ", "amount": 25},
+    {"order_id": "A-1001", "amount": 25.0},
+]
+print("distinct keys:", len({intent_key("run7", 3, "refund", a) for a in args_variants}), "(wanted 1)")
+print("distinct raw-JSON keys:", len({json.dumps(a, sort_keys=True) for a in args_variants}))
+
+print("\n== 3. Ledger + forwarded key, crash after effect, then resume")
+api, led = PaymentAPI(), Ledger()
+try:
+    run_tool(led, api, "run7", 3, args_variants[0], crash_after_effect=True)
+except Crash as e:
+    print("crash:", e)
+for a in args_variants[1:]:
+    print("resume ->", run_tool(led, api, "run7", 3, a))
+print("refunds issued:", len(api.charges))
+print("replay ->", run_tool(led, api, "run7", 3, args_variants[2]))
+
+print("\n== 4. Provider WITHOUT idempotency support, crash after effect")
+api, led = PaymentAPI(), Ledger()
+try:
+    run_tool(led, api, "run8", 1, args_variants[0], crash_after_effect=True, forward_key=False)
+except Crash: pass
+try:
+    run_tool(led, api, "run8", 1, args_variants[0], forward_key=False)
+except RuntimeError as e:
+    print("blocked:", e, "| refunds so far:", len(api.charges))
+
+print("\n== 5. Different logical step, same args: a legit second refund")
+api, led = PaymentAPI(), Ledger()
+run_tool(led, api, "run9", 1, args_variants[0]); run_tool(led, api, "run9", 2, args_variants[0])
+print("refunds issued:", len(api.charges))
+
+Output from running it:
+== 1. Naive: framework retries a tool call after a timeout (no key)
+refunds issued: 3 (wanted 1)
+
+== 2. Same logical call, model rephrases arguments across retries
+distinct keys: 1 (wanted 1)
+distinct raw-JSON keys: 3
+
+== 3. Ledger + forwarded key, crash after effect, then resume
+crash: process died after the refund, before ledger commit
+resume -> {'refund_id': 'rf_1', 'order_id': 'A-1001', 'cents': 2500}
+resume -> {'replayed': True, 'refund_id': 'rf_1', 'order_id': 'A-1001', 'cents': 2500}
+refunds issued: 1
+replay -> {'replayed': True, 'refund_id': 'rf_1', 'order_id': 'A-1001', 'cents': 2500}
+
+== 4. Provider WITHOUT idempotency support, crash after effect
+blocked: ambiguous: pending intent and provider has no idempotency | refunds so far: 1
+
+== 5. Different logical step, same args: a legit second refund
+refunds issued: 2
+
+Reading the output case by case:
+Naive retries issue three refunds for what the user intended as one. This is the baseline most agent prototypes ship with.
+Three argument spellings, three raw-JSON keys, one canonical key. This is the LLM-specific failure. Hashing raw arguments would have given you no protection against a model that rephrases.
+Crash after the effect, then resume: the ledger sees pending, forwards the same key, the provider returns the original result instead of refunding again, and the final count is one refund. Later replays short-circuit from the ledger without touching the provider.
+Provider without idempotency: the code refuses to guess and raises. One refund has already happened, and the correct move is a lookup or human review, not a retry.
+Different logical step, same arguments: two refunds, as intended. This is the check that your key is not too coarse.
+Idempotency machinery is expensive to apply everywhere. A simple classification prevents both under- and over-engineering:
+
+
+
+Class
+Example
+Policy
+
+
+
+
+Read-only
+search, fetch order
+Retry freely, cache if useful
+
+
+Naturally idempotent write
+set status to shipped
+
+Retry freely, but watch for last-write-wins races
+
+
+Keyed write
+refund, create invoice
+Ledger plus forwarded key, as above
+
+
+Non-idempotent, no key support
+send email, post to chat
+At-most-once: record intent, never auto-retry on pending, escalate
+
+
+Irreversible and high-impact
+delete data, wire transfer
+Human approval gate regardless of idempotency
+
+
+
+Most real incidents I would expect in this area come from the fourth row, because email and chat APIs usually have no dedupe, and "retry on timeout" feels harmless.
+Be explicit about what you are not protected from, because the ledger creates a false sense of safety.
+Key collisions across tenants or runs. Scope keys to a tenant and run. A global key space eventually collides.
+Ledger and provider TTL mismatch. If the provider forgets keys after 24 hours and your run resumes after 48, the retry is a brand new refund. Make your ledger's resume window shorter than the provider's retention, and verify the retention in the provider's documentation rather than assuming.
+Semantic duplicates. The model asks for a refund of $25, then, after a rephrased user message, a "goodwill credit" of $25. Different tools, same business effect. Idempotency keys cannot see this; business rules can (for example, a per-order refund cap enforced in the tool itself).
+Stale arguments on replay. Replaying a stored call is only correct if the world has not changed. Re-validate preconditions (order still refundable?) on resume, not just the key.
+Parallel calls racing on one ledger row. The unique constraint handles this correctly in the sketch above, but only if your store enforces uniqueness atomically. Check-then-insert in application code does not.
+Keys fix duplicates. They do not bound damage. Add these independently:
+Per-run side-effect budget. Cap writes per run, for example at most N refunds and M dollars. A looping agent hits the cap instead of your payment provider.
+Tool-level invariants. The refund tool itself enforces "total refunded must not exceed order total." Do not rely on the prompt to say so.
+Dry-run and approval for high-impact classes. Return a proposed action for confirmation rather than executing.
+Audit trail that records the model's original arguments and the canonical form. When something goes wrong, you need both to explain it.
+When someone proposes giving an agent a new write-capable tool, these questions fit in a design review:
+What is this tool's class from the table above, and who decided?
+What is the key derived from, and is the step identifier stable across replays?
+Does the downstream system dedupe? For how long? Where is that documented?
+What happens on pending after a crash, specifically?
+What invariant inside the tool stops a correct-looking but wrong call?
+What is the maximum blast radius of one runaway run?
+If the team cannot answer 4 and 6 crisply, the tool is not ready for autonomous use, whatever the demo looks like.
+Latency and complexity: the ledger adds a write before every effectful call. For read-heavy agents this is irrelevant; for chatty write-heavy ones, measure it.
+Canonicalization is a policy decision. Deciding that $25 equals 25.00 is easy; deciding whether two free-text fields are "the same" is not. Keep free text out of the key unless it truly defines identity, and accept that you will sometimes under-dedupe.
+At-most-once versus at-least-once. For some actions a missed execution is worse than a duplicate (an alert page). Choose per tool, deliberately, and write the choice down.
+Duplicate tool calls come from transports, replays, the model re-planning, parallel calls, and humans. Only the first two are classic.
+Derive keys from canonicalized arguments plus a stable logical step, not raw bytes or a loop counter.
+Write intent before the effect and the result after it. Treat pending as "unknown," and retry only when the provider can dedupe.
+Classify tools; do not apply the same policy to refunds and to emails.
+Keys prevent duplicates, not damage. Add budgets, in-tool invariants, and approval gates.
+Stripe documentation, Idempotent requests.
+IETF, The Idempotency-Key HTTP Header Field (httpapi working group draft).
+Amazon Builders' Library, Timeouts, retries, and backoff with jitter.
+Pat Helland, Idempotence Is Not a Medical Condition, ACM Queue.
+Chris Richardson, Transactional outbox pattern.
+AI Production Debugging Playbook for Backend Engineers: A practical companion for diagnosing misbehaving LLM-backed features once they are running in production.
+ProdRescue Newsletter on Substack: Weekly deep dives on production incidents, distributed systems, and Staff/Principal engineering trade-offs.
+This article was written with AI assistance for editing, structure, and paragraph refinement. The technical content and arguments are based on research and engineering judgment. The Python examples were executed locally (Python 3.13) and the output shown is from that run. The refund scenario is an illustrative model, not a description of a real incident or a specific vendor's framework...."
+image: /img/blog/generated/designing-robust-idempotency-for-llm-agent-tool-calls-cover.svg
+---
+ 
+<!--truncate-->
+ 
+import SocialShare from "@site/src/components/SocialShare";
+import GiscusComments from "@site/src/components/GiscusComments";
+import Newsletter from "@site/src/components/Newsletter";
+
+![Designing Robust Idempotency for LLM Agent Tool Calls](/img/blog/generated/designing-robust-idempotency-for-llm-agent-tool-calls-cover.svg)
+
+*Photo credit: Scafblog automation*
+
+
+### The Complexity of LLM Agents in Distributed Systems
+
+Large Language Model (LLM) agents introduce a new layer of complexity in distributed systems due to their non-deterministic behavior. Unlike traditional systems, where the same input consistently produces the same output, LLMs can generate varied responses even for identical prompts. This variability complicates the implementation of idempotency—ensuring that repeated calls to a tool yield the same effect without unintended side effects. As such, software engineers must adopt a nuanced approach to idempotency that accounts for the unique challenges posed by LLMs.
+
+### Defining Idempotency for LLM Applications
+
+Idempotency, in the context of LLMs, refers to the property of an operation where repeated executions yield the same result without side effects. For instance, if an LLM agent issues a command to issue a refund, the system must guarantee that this refund is processed only once, regardless of how many times the command is retried due to errors or timeouts. In LLM applications, achieving true idempotency requires not only returning the same result but also ensuring that the same side effect does not occur multiple times.
+
+### Identifying Sources of Duplicate Calls
+
+Duplicate tool calls in LLM agents can stem from various sources, including transport retries, orchestrator replays after a crash, model re-planning due to ambiguous results, parallel tool calls, and human interventions like clicking "regenerate." Each of these scenarios can lead to the same tool being invoked multiple times, often with slightly altered arguments. For example, a refund command may be issued with different formatting or casing, which traditional systems might treat as distinct requests. This variability necessitates a more sophisticated approach to managing idempotency.
+
+### Adapting Traditional Strategies for LLMs
+
+Traditional idempotency strategies often rely on exact argument matching to identify duplicate calls. However, this method is inadequate in LLM contexts due to the variability in argument phrasing. To adapt, it is essential to implement a canonicalization process that normalizes inputs before generating an idempotency key. This process may include stripping whitespace, standardizing case, and converting currency formats to a consistent representation. Such normalization ensures that logically equivalent calls are treated as duplicates, thus preventing unintended side effects.
+
+### Implementing an Idempotency Framework: A Practical Example
+
+To illustrate the implementation of an idempotency framework for LLM agents, consider the following Python code snippet that simulates a payment API with idempotency support. This example uses a simple in-memory ledger to track the state of each operation.
+
+```python
+import hashlib
+import json
+import sqlite3
+
+class PaymentAPI:
+    def __init__(self):
+        self.charges = []
+        self.seen_keys = {}
+
+    def refund(self, order_id, cents, idem_key=None):
+        if idem_key and idem_key in self.seen_keys:
+            return self.seen_keys[idem_key]
+        self.charges.append((order_id, -cents))
+        res = {"refund_id": f"rf_{len(self.charges)}", "order_id": order_id, "cents": cents}
+        if idem_key:
+            self.seen_keys[idem_key] = res
+        return res
+
+def canonical(args):
+    norm = {}
+    for k, v in args.items():
+        if isinstance(v, str):
+            v = v.strip().upper()
+        if k == "amount" and isinstance(v, str):
+            v = round(float(v.replace("$", "")) * 100)
+        norm[k] = v
+    return json.dumps(norm, sort_keys=True)
+
+def intent_key(run_id, logical_step, tool, args):
+    raw = f"{run_id}|{logical_step}|{tool}|{canonical(args)}"
+    return hashlib.sha256(raw.encode()).hexdigest()[:24]
+
+class Ledger:
+    def __init__(self):
+        self.db = sqlite3.connect(":memory:")
+        self.db.execute("create table l(k text primary key, state text, result text)")
+
+    def begin(self, k):
+        try:
+            self.db.execute("insert into l values(?, 'pending', null)", (k,))
+            self.db.commit()
+            return "new"
+        except sqlite3.IntegrityError:
+            s, r = self.db.execute("select state,result from l where k=?", (k,)).fetchone()
+            return s if s == "pending" else ("done", json.loads(r))
+
+    def commit(self, k, result):
+        self.db.execute("update l set state='done', result=? where k=?", (json.dumps(result), k))
+        self.db.commit()
+```
+
+This code provides a foundational structure for managing tool calls while ensuring idempotency. The `PaymentAPI` class simulates a payment system, while the `Ledger` class tracks the state of each operation. The `canonical` function normalizes inputs, and the `intent_key` function generates a unique key based on the run ID, logical step, tool name, and canonicalized arguments.
+
+### Managing Edge Cases in LLM Tool Calls
+
+Despite implementing idempotency strategies, edge cases exist where retries can lead to errors. For instance, if a tool call is retried after a side effect has occurred but before the state is recorded, the system may end up in an inconsistent state. In such scenarios, it is crucial to determine whether the downstream service supports idempotency keys. If it does, the system can safely retry the operation. If not, the process must either look up the effect using a natural key or escalate the issue to a human operator.
+
+### Best Practices for Safe Retry Mechanisms
+
+To ensure robust retry mechanisms in LLM agent tool calls, several best practices should be followed:
+
+1. **Canonicalization of Arguments**: Always normalize inputs before generating idempotency keys to avoid discrepancies due to formatting differences.
+
+2. **Stable Logical Identifiers**: Use stable identifiers for logical steps in the workflow rather than relying on counters that may change between retries.
+
+3. **Write Intent Before Effect**: Record the intent of the operation before executing it, and only write the result afterward. This approach allows the system to handle pending states effectively.
+
+4. **Classify Tool Operations**: Differentiate between read-only, naturally idempotent writes, keyed writes, and non-idempotent operations. Each category requires a tailored approach to retries and error handling.
+
+5. **Implement Budgets and Invariants**: Establish limits on the number of retries and the total impact of operations to prevent runaway processes from causing substantial damage.
+
+### Future Directions for LLM Agent Reliability
+
+As LLM agents continue to evolve, the need for robust idempotency mechanisms will only increase. Future systems must incorporate advanced monitoring and logging capabilities to track the behavior of tool calls, especially in distributed environments. Additionally, machine learning models should be trained to recognize patterns of failure and adapt their retry strategies accordingly. This adaptability will enhance the reliability and safety of LLM agents in real-world applications.
+
+### Conclusion: Embracing the Challenges of Non-Determinism
+
+In summary, ensuring safe retries in LLM agent tool calls is a complex challenge that requires a nuanced understanding of idempotency. By implementing robust strategies that account for the unique challenges posed by non-deterministic calls, developers can mitigate the risks of unintended side effects in distributed systems. As the landscape of AI and distributed systems continues to evolve, embracing these complexities with careful design will be essential for building reliable and effective LLM agents.
+
+---
+
+## 📌 About This Article
+
+Enjoyed this article? Share your thoughts in the comments below. Found it useful? Subscribe for weekly technical deep-dives.
+
+**Source:** [Read the original discussion](https://dev.to/devrim_ozcay_77596289f06b/making-llm-agent-tool-calls-safe-to-retry-idempotency-keys-intent-ledgers-and-side-effects-47fb)
+
+---
+
+<SocialShare title="Designing Robust Idempotency for LLM Agent Tool Calls" slug="designing-robust-idempotency-for-llm-agent-tool-calls" />
+
+---
+
+## 💬 Join the Conversation
+
+Have thoughts on this? Questions or insights to share?
+
+> 💡 **Note:** Sign in with GitHub to leave a comment. It's free and takes 10 seconds.
+
+<GiscusComments />
+
+---
+
+<Newsletter
+  title="🚀 Stay Updated"
+  description="Get weekly insights on technology and innovation delivered to your inbox"
+  buttonText="Subscribe"
+  theme="secondary"
+/>
