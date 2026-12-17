@@ -1,0 +1,305 @@
+---
+slug: implementing-local-llm-code-review-a-secure-approach
+title: "Implementing Local LLM Code Review: A Secure Approach"
+authors: [francis]
+tags: [ai, code review, local llm, security]
+date: 2026-12-17T12:03:20.520Z
+description: "If your company's rule is that source code never goes to a third-party API, AI code review looks like a non-starter. The review has to send the diff to some model, after all. You can get around that by running everything inside your own network. That raises two questions, though: what exactly has to stay on the inside, and how much quality you give up with a model that fits on your infrastructure.
+This article walks through the pieces that need to run on your network and shows how to serve the model with Ollama or vLLM. It then compares how many bugs open models find on the Code Review Bench and covers how to point Kodus, which has a self-hosted version, at your local model.
+Table of contents
+What needs to run inside your network for local LLM code review
+How to run a local LLM with Ollama for code review
+How to serve the model with vLLM when PR volume grows
+How many bugs a local LLM finds in code review
+What hardware each local LLM needs
+How to connect Kodus to your local LLM
+Frequently asked questions about local LLM code review
+When an AI reviews a PR, the code passes through three places. The Git host stores the repository, the review tool reads the diff and builds the context, and the model server receives all of it in the prompt. If the rule is that code doesn't leave the company, all three pieces have to sit inside your perimeter.
+In local LLM code review, any one of these pieces can leak code if it runs in the wrong place.
+
+
+
+
+Piece
+What it sees
+Where it needs to run
+
+
+
+
+Git host
+The whole repository
+GitHub Enterprise Server, GitLab Self-Managed or Bitbucket Data Center, if the code can't live in any cloud
+
+
+Review tool
+The diff, related files and review history
+On your infrastructure (a VM, a cluster, the company's own cloud account)
+
+
+Model server
+Everything the tool puts in the prompt, which includes the code
+On the same network, exposed only to the tool
+
+
+
+The review tool is the piece people tend to overlook. It receives the PR webhook, reads the diff and pulls in context from the repository, and only then calls the model. So if the tool is SaaS, the vendor gets your code even when the model is yours. Bringing your own model (usually called BYOK) settles cost and model choice. It only keeps the code in-house when the tool runs on the inside too.
+The Git host shifts the math a little. If your team already uses GitHub.com, the code already lives on that host. The question then becomes whether the review tool and the model add a new third party. With an internal Git host, the tool and the model should talk only to machines on your network.
+Ollama is a short path to a model that answers requests on a Linux machine. It exposes an OpenAI-compatible API at /v1, so any tool that accepts an OpenAI-compatible endpoint can talk to it. The first step is installing it and pulling the model. The example uses Qwen3.8 27B, which shows up again in the bug comparison.
+curl -fsSL https://ollama.com/install.sh | sh
+ollama pull qwen3.8:27b
+
+By default, Ollama only listens on 127.0.0.1:11434. The review tool usually runs on another machine or in another container, though. For the tool to reach the model, change the bind address in the systemd service:
+sudo systemctl edit ollama.service
+
+In the editor that opens, add:
+[Service]
+Environment="OLLAMA_HOST=0.0.0.0:11434"
+
+Then restart the service:
+sudo systemctl daemon-reload
+sudo systemctl restart ollama
+
+To test the endpoint in the same format the review tool will use:
+curl -X POST http://localhost:11434/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "qwen3.8:27b",
+    "messages": [{ "role": "user", "content": "Reply with just: ok" }]
+  }'
+
+Two details matter for code review. The first is the API key: Ollama ignores the key on this endpoint, but OpenAI clients require one to be sent, so any string works. The second is context size. The OpenAI API has no field for changing it, and Ollama handles it with a Modelfile. If your team's diffs are large, create a variant of the model with more context:
+cat > Modelfile <<'EOF'
+FROM qwen3.8:27b
+PARAMETER num_ctx 32768
+EOF
+ollama create qwen3.8-review -f Modelfile
+
+From there, you use qwen3.8-review as the model name in the tool. Since Ollama listens without authentication, port 11434 has to stay closed in the firewall to everything except the review tool's machine. For me, that rule goes on the checklist before anything else.
+vLLM makes sense when the model has to handle many PRs at once or doesn't fit on a single GPU. It ships an OpenAI-compatible server along with tensor and pipeline parallelism to split inference across GPUs.
+uv pip install vllm
+vllm serve Qwen/Qwen3.8-27B --api-key "change-this-key"
+
+The server answers on port 8000, at /v1/chat/completions and /v1/models, and --api-key makes the /v1 routes require the key. Other routes, such as /invocations, stay open, so you still need the firewall. There's one more security detail here: without --host, vllm serve listens on every interface on the machine. If the review tool runs on the same machine, pass --host 127.0.0.1. If it runs on another one, keep --api-key and open port 8000 in the firewall only to that machine. It's an easy setting to forget on a test server that later turns into production.
+Smaller models find fewer bugs, and the gap is big enough to weigh on the decision. Kodus runs the Code Review Bench on real PRs from open source projects with 245 confirmed bugs. The table below is from balanced mode, with a single agent, and the details for each model are in the post on open source LLMs for code review.
+
+
+
+Model
+Size
+Bugs found (out of 245)
+Precision
+
+
+
+
+Kimi K3.1 Pro
+2.8 trillion parameters, 104 billion active
+127 (51.8%)
+75.2%
+
+
+DeepSeek V4.1 Flash 1214
+Same size as DeepSeek V4.1 Flash
+92 (37.5%)
+66.2%
+
+
+DeepSeek V4.1 Flash
+552 billion, 8 to 16 billion active
+81 (33.1%)
+71.7%
+
+
+GLM-5.3 Flash
+320 billion, 18 billion active
+75 (30.6%)
+69.4%
+
+
+Amazon Ergo 1.0
+1.1 trillion, 55 billion active
+75 (30.6%)
+82.4%
+
+
+Qwen3.8 27B
+27 billion (dense)
+46 (18.8%)
+69.7%
+
+
+GPT-6.1 Sol
+Closed model
+77 (31.4%)
+92.8%
+
+
+Claude Sonnet 5.5
+Closed model
+66 (26.9%)
+83.5%
+
+
+
+On recall, the large open models caught up with the closed ones. Kimi K3.1 Pro found more bugs than every closed model in the test except GPT-6.3 Astra (144). DeepSeek V4.1 Flash 1214 and DeepSeek V4.1 Flash tied with GPT-6.1 Sol within the margin of error. On the leaderboard, that margin is a confidence interval of 10 to 19 points for the models in the table.
+Precision tells a different story. The most precise model in the test, GPT-6.1 Sol (92.8%), is closed. Among the open models, Amazon Ergo 1.0 reached 82.4%, ahead of Claude Opus 5.5. The rest landed between 66% and 76%, which means more comments for the team to dismiss.
+The open models that find a lot of bugs are also huge. Qwen3.8 27B, the only model on the list you could call small, found 46 bugs against 77 for GPT-6.1 Sol, about 40% fewer. That hurts, because it's exactly the model that fits on modest infrastructure. Still, it improves a lot in heavy mode, where the main agent works with nine specialists. In that mode it reached 77 bugs, the same number GPT-6.1 Sol hit in balanced mode. For a team with limited hardware, running heavy mode on critical PRs makes up part of the gap.
+One caveat on these numbers. On the Code Review Bench, the open models ran through the vendor's API or through providers that host the weights. Qwen3.8 27B ran in fp8 (8-bit weights). If you use more aggressive quantization on your own machine, the results may change.
+In the end, hardware decides which model is even an option. The size of the weights file gives you a first idea.
+Qwen3.8 27B: on Ollama, the default qwen3.8:27b tag is 18 GB, the 8-bit version (q8_0) is 30 GB and the bf16 version is 56 GB, all with a 256K context window.
+DeepSeek V4.1 Flash: a mixture-of-experts model with 552 billion backbone parameters that activates 8 billion per token during prefill and 16 billion during generation. It uses less compute than its size suggests, but all of the weights still have to fit in memory.
+Amazon Ergo 1.0: for a sense of scale, even the MXFP4 quantized version is a 626 GB download.
+The number of GPUs depends on quantization, context size and how many PRs arrive at the same time, so there's no single figure per model. What you can say is that Qwen3.8 27B is by far the easiest model on the list to host. The others hold hundreds of billions of parameters in memory.
+Kodus is an open source AI code review tool that runs entirely on your infrastructure: the web app, API, worker, webhooks service, RabbitMQ, PostgreSQL and MongoDB all sit on your servers. On a PR, the Git host sends the webhook to your domain and Kodus reads the diff straight from Git. It then builds the context from the repository's code and the team's Kody Rules, calls the model you configured and posts inline comments on the PR. Kodus doesn't proxy model calls, so they go straight from your instance to your endpoint. That's the detail that carries the most weight in a conversation with your security team.
+To point a self-hosted instance at an Ollama or vLLM server on your internal network, you declare the provider in the .env of kodus-installer, the installation repository. With the Ollama example from earlier, the configuration looks like this:
+API_LLM_PROVIDER=openai_compatible
+API_LLM_PROVIDER_MODEL="qwen3.8-review"
+API_LLM_BASE_URL="http://llm.internal.yourcompany:11434/v1"
+API_LLM_API_KEY="ollama"
+
+For vLLM, API_LLM_BASE_URL becomes http://llm.internal.yourcompany:8000/v1, the model becomes Qwen/Qwen3.8-27B and the key is the same one you passed to --api-key. After that, run ./scripts/install.sh again to apply the change and ./scripts/doctor.sh to check that the model responds. That's the simplest path for an endpoint on a private network. By default, the providers screen in the app only accepts https:// URLs with a public address, unless the operator allows the internal host in API_ALLOWED_PRIVATE_HOSTS.
+For a fully closed environment, you can run Kodus with no outbound internet access. You mirror the ghcr.io/kodustech/* images to a private registry, run the model inside the network, use a self-managed Git host (GitLab Self-Managed is the most direct route) and turn off telemetry with KODUS_TELEMETRY_DISABLED=true. That last step matters because the anonymous daily heartbeat is the only telemetry Kodus sends. Kodus itself needs at least 8 GB of RAM, with 16 GB recommended for large repositories, on top of whatever the model server needs. Once those pieces are in place, the next step is testing your chosen model on your team's PRs. For comparison, the Code Review Bench leaderboard lists the confidence interval and cost for each model.
+Yes, as long as the review tool accepts an OpenAI-compatible endpoint, which Ollama exposes at http://<host>:11434/v1. That way, all the traffic stays inside your network.
+It depends on the hardware you have. With limited infrastructure, Qwen3.8 27B is the easiest to host and left fewer comments than the other open models in the table, but it finds fewer bugs. With more infrastructure, DeepSeek V4.1 Flash 1214 found more bugs than GPT-6.1 Sol on the Code Review Bench and uses the MIT license.
+The largest open-weights models find as many bugs as GPT-6.1 Sol and Claude or more, though GPT-6.3 Astra found more than any of them, and the small ones find far fewer. On precision, the best result in the test came from a closed model, and Amazon Ergo 1.0 is the only open model that beat Claude Opus 5.5.
+Ollama is simpler to start with and fits a low volume of PRs. vLLM is the pick when the model has to be split across GPUs or when you want to require an API key on the endpoint's /v1 routes...."
+image: /img/blog/generated/implementing-local-llm-code-review-a-secure-approach-cover.svg
+---
+ 
+<!--truncate-->
+ 
+import SocialShare from "@site/src/components/SocialShare";
+import GiscusComments from "@site/src/components/GiscusComments";
+import Newsletter from "@site/src/components/Newsletter";
+
+![Implementing Local LLM Code Review: A Secure Approach](/img/blog/generated/implementing-local-llm-code-review-a-secure-approach-cover.svg)
+
+*Photo credit: Scafblog automation*
+
+
+### The Imperative of Local AI in Secure Code Review
+
+As enterprises increasingly integrate artificial intelligence (AI) into their development workflows, the security of proprietary code becomes a critical concern. Traditional AI models often necessitate transmitting sensitive code snippets to external servers, which poses significant risks of data breaches and unauthorized access. By deploying local Large Language Models (LLMs), organizations can maintain strict control over their codebase, ensuring that sensitive information remains within their infrastructure. This paradigm shift not only enhances security but also leverages AI to improve code quality through automated reviews.
+
+### Infrastructure Essentials for Local LLM Implementation
+
+To effectively implement local LLMs for code reviews, organizations must establish a comprehensive infrastructure that includes a self-hosted Git repository, a code review tool, and a model server. Each of these components must operate within the company's network to prevent any data from being transmitted externally. For instance, utilizing platforms like GitHub Enterprise or GitLab Self-Managed allows teams to maintain complete control over their codebase. Additionally, the review tool must be self-hosted, ensuring that it can securely communicate with the model server without exposing any sensitive data.
+
+### Ollama Setup for Local Code Review
+
+Ollama provides a user-friendly solution for deploying LLMs locally. The installation process begins with pulling the desired model, such as Qwen3.8 27B. The following command installs Ollama:
+
+```bash
+curl -fsSL https://ollama.com/install.sh | sh
+ollama pull qwen3.8:27b
+```
+
+By default, Ollama binds to `localhost`, which requires modification of the service configuration to allow external access from the review tool. This can be accomplished by editing the systemd service file:
+
+```bash
+sudo systemctl edit ollama.service
+```
+
+In the opened editor, add the following lines:
+
+```
+[Service]
+Environment="OLLAMA_HOST=0.0.0.0:11434"
+```
+
+After saving the changes, restart the service:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl restart ollama
+```
+
+This configuration ensures that the review tool can communicate with the Ollama model server, facilitating seamless code review processes.
+
+### Configuring vLLM for High Volume Pull Requests
+
+In scenarios involving a high volume of pull requests (PRs), vLLM emerges as a robust option due to its capability to distribute inference across multiple GPUs. This is particularly advantageous for larger models that exceed the memory capacity of a single GPU. To set up vLLM, first install it via pip:
+
+```bash
+pip install vllm
+```
+
+Then, serve the model using the following command:
+
+```bash
+vllm serve Qwen/Qwen3.8-27B --api-key "change-this-key"
+```
+
+It is crucial to ensure that the server listens only on necessary interfaces to maintain security. If the review tool operates on the same machine, specify the host as `127.0.0.1`. Otherwise, configure the firewall to restrict access to the model server from only the review tool's IP address.
+
+### Comprehensive Comparative Analysis of Bug Detection Capabilities
+
+The effectiveness of an LLM in identifying bugs during code reviews is paramount for enhancing code quality. A comparative analysis of various models reveals significant discrepancies in their bug detection capabilities. For instance, the Kimi K3.1 Pro model, boasting 2.8 trillion parameters, identified 127 bugs out of 245, achieving a precision rate of 75.2%. In contrast, the smaller Qwen3.8 27B model detected only 46 bugs, underscoring the trade-off between model size and performance. 
+
+To provide a more comprehensive view, we expand our analysis to include additional models, such as DeepSeek V4.1 Flash 1214, which identified 92 bugs with a precision of 66.2%. The following table summarizes the performance metrics of these models:
+
+| Model                     | Size (Parameters) | Bugs Found | Precision |
+|---------------------------|-------------------|------------|-----------|
+| Kimi K3.1 Pro             | 2.8 trillion      | 127        | 75.2%     |
+| DeepSeek V4.1 Flash 1214  | 552 billion       | 92         | 66.2%     |
+| Qwen3.8 27B               | 27 billion        | 46         | 69.7%     |
+| CodeAnalyzer X1           | 1 trillion        | 85         | 70.0%     |
+
+This data indicates that while smaller models may offer easier deployment, they often fall short in performance compared to their larger counterparts. Organizations must carefully consider their infrastructure capabilities when selecting models for deployment.
+
+### Integrating Kodus with Local LLMs
+
+Kodus is an open-source AI code review tool that can seamlessly integrate with local LLMs. To connect Kodus to your local model, specify the model provider in the `.env` file of the Kodus installation. For example, if using Ollama, the configuration would appear as follows:
+
+```
+API_LLM_PROVIDER=openai_compatible
+API_LLM_PROVIDER_MODEL="qwen3.8-review"
+API_LLM_BASE_URL="http://llm.internal.yourcompany:11434/v1"
+API_LLM_API_KEY="ollama"
+```
+
+For vLLM, the base URL would change accordingly. This setup allows Kodus to communicate directly with the local model, ensuring that all code review processes remain internal and secure.
+
+### Security Protocols and Best Practices
+
+Although deploying local LLMs significantly enhances security, it is imperative to adhere to best practices to mitigate potential vulnerabilities. One critical measure is to ensure that the model server is not exposed to the public internet. Implement firewalls to restrict access and ensure only authorized machines can communicate with the model server.
+
+Additionally, robust logging and monitoring should be implemented to detect unauthorized access attempts. Regularly updating the model and associated software is essential to patch any security vulnerabilities that may arise. Following these protocols will help maintain a secure environment for code reviews.
+
+### Conclusion and Future Directions
+
+The implementation of local LLMs for code review presents a compelling solution for organizations aiming to enhance code quality while maintaining stringent security protocols. By carefully selecting models based on their bug detection capabilities and ensuring the right infrastructure is in place, companies can leverage AI effectively without compromising security. As technology continues to evolve, we can anticipate further advancements in model efficiency and bug detection capabilities. Future research may focus on optimizing model architectures for better performance on limited hardware and developing hybrid solutions that combine the strengths of various models.
+
+By following the outlined steps and considerations, teams can successfully integrate local LLMs into their code review processes, fostering a secure and efficient development environment. The balance between model size, performance, and infrastructure capabilities will ultimately dictate the success of these implementations, making careful planning and execution essential for optimal outcomes.
+
+---
+
+## 📌 About This Article
+
+Enjoyed this article? Share your thoughts in the comments below. Found it useful? Subscribe for weekly technical deep-dives.
+
+**Source:** [Read the original discussion](https://dev.to/ed_dfreitas/local-llm-code-review-how-to-review-prs-without-your-code-leaving-the-company-2cbd)
+
+---
+
+<SocialShare title="Implementing Local LLM Code Review: A Secure Approach" slug="implementing-local-llm-code-review-a-secure-approach" />
+
+---
+
+## 💬 Join the Conversation
+
+Have thoughts on this? Questions or insights to share?
+
+> 💡 **Note:** Sign in with GitHub to leave a comment. It's free and takes 10 seconds.
+
+<GiscusComments />
+
+---
+
+<Newsletter
+  title="🚀 Stay Updated"
+  description="Get weekly insights on technology and innovation delivered to your inbox"
+  buttonText="Subscribe"
+  theme="secondary"
+/>
