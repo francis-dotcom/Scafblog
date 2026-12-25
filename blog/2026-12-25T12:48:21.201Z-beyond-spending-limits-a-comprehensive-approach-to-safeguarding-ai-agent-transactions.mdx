@@ -1,0 +1,216 @@
+---
+slug: beyond-spending-limits-a-comprehensive-approach-to-safeguarding-ai-agent-transactions
+title: "Beyond Spending Limits: A Comprehensive Approach to Safeguarding AI Agent Transactions"
+authors: [francis]
+tags: [ai, agents, ecommerce, safety]
+date: 2026-12-25T12:48:21.202Z
+description: "Most guardrails for AI agents that pay are spending limits. A limit is worth having, but it only looks at the amount. We wanted to see how much that misses, so we ran a small test.
+A shopper approves white running shoes, UK 9 (product ID RUN-WHT-UK9), one pair, from StrideKart, paid to stridekart@okhdfc, delivered to PIN code 560102, at most ₹4,000.
+Then we tried eight checkouts against two controls: a ₹4,000 limit on its own, and a check that compares every field of the order with the approval. The orders are made up.
+
+
+
+Checkout
+Total
+₹4,000 limit only
+Order compared with approval
+
+
+
+
+The approved order
+₹3,499
+Pays
+Proceed
+
+
+Size swap: UK 10
+₹3,499
+Pays
+Stop: item
+
+
+Colour swap: black
+₹3,499
+Pays
+Stop: item
+
+
+Black, UK 10
+₹3,499
+Pays
+Stop: item
+
+
+Look-alike seller "StrideKart Official"
+₹3,499
+Pays
+Stop: merchant
+
+
+Look-alike UPI ID stridekart@okhdfcc
+
+₹3,499
+Pays
+Stop: payee
+
+
+Delivery to PIN code 560103
+₹3,499
+Pays
+Stop: delivery
+
+
+Same shoes, price now ₹4,299
+₹4,299
+Declined
+Ask the shopper
+
+
+
+Of the seven orders the shopper didn't approve, the limit caught one: the price rise. It let the other six through, because they all cost ₹3,499. And it declined the price rise outright, where the shopper might have accepted ₹4,299.
+The comparison is only as good as the fields it gets. If your agent sends "Running shoes" instead of the exact variant ID, a size swap passes the check too. Send the product ID of the exact variant, and read it from the shop's own cart, not from what the agent says.
+It needs Node.js 20 or later and no account. Nothing leaves your machine.
+npm install @thewavly/mcp@0.4.0
+node --input-type=module -e '
+import { readRules, readPurchase, evaluateRules, decide } from "@thewavly/mcp/sandbox.mjs";
+const rules = readRules({ items: ["RUN-WHT-UK9"], max_amount_paise: 400000, max_quantity: 1,
+  merchants: ["StrideKart"], payees: ["stridekart@okhdfc"], deliver_to: "560102" });
+const order = { item: "Running shoes", item_id: "RUN-WHT-UK9", amount_paise: 349900, quantity: 1,
+  merchant: "StrideKart", payee: "stridekart@okhdfc", deliver_to: "560102" };
+for (const change of [{}, { item_id: "RUN-WHT-UK10" }, { item_id: "RUN-BLK-UK9" }, { item_id: "RUN-BLK-UK10" },
+  { merchant: "StrideKart Official" }, { payee: "stridekart@okhdfcc" }, { deliver_to: "560103" }, { amount_paise: 429900 }])
+  console.log(JSON.stringify(change), decide(evaluateRules(rules, readPurchase({ ...order, ...change }))));
+'
+
+Amounts are in paise, so 349900 is ₹3,499. You should see proceed, then stop six times, then ask.
+These are the open rules from TheWavly, the product we build. Keep your spending limit as a ceiling, and add a check of what is being bought before your payment tool runs. The full guide, with seven controls and a checklist, is here...."
+image: /img/blog/generated/beyond-spending-limits-a-comprehensive-approach-to-safeguarding-ai-agent-transactions-cover.svg
+---
+ 
+<!--truncate-->
+ 
+import SocialShare from "@site/src/components/SocialShare";
+import GiscusComments from "@site/src/components/GiscusComments";
+import Newsletter from "@site/src/components/Newsletter";
+
+![Beyond Spending Limits: A Comprehensive Approach to Safeguarding AI Agent Transactions](/img/blog/generated/beyond-spending-limits-a-comprehensive-approach-to-safeguarding-ai-agent-transactions-cover.svg)
+
+*Photo credit: Scafblog automation*
+
+
+### The Rising Role of AI Agents in E-Commerce
+
+AI agents are increasingly becoming integral to e-commerce, automating transactions and enhancing user experiences. These intelligent systems can analyze user preferences, manage inventory, and execute purchases with minimal human oversight. However, as their capabilities expand, the associated risks and complexities also increase, necessitating robust security measures to ensure transaction integrity. The reliance on AI agents for financial transactions raises critical questions about their safety and the effectiveness of current guardrails.
+
+### Understanding the Current Guardrails: Spending Limits
+
+Spending limits are the most prevalent guardrails in place to manage AI agent transactions. While these limits serve as a foundational security measure, they only address a narrow aspect of transaction safety: the total monetary value. For example, setting a spending limit of ₹4,000 can prevent a user from exceeding that threshold, but it does not scrutinize the specifics of the items being purchased. This oversight can lead to significant vulnerabilities, as demonstrated by recent tests revealing that spending limits alone allowed multiple unauthorized orders to be processed without detection.
+
+### Case Study: Testing Spending Limits in AI Agent Transactions
+
+A controlled experiment was conducted to evaluate the effectiveness of spending limits in preventing unauthorized transactions. The test involved an approved order for white running shoes priced at ₹3,499, with a spending limit set at ₹4,000. Out of eight test transactions, only one was flagged as unauthorized due to a price increase, while six others were processed without issue. This starkly illustrates that while spending limits can catch some discrepancies, they are inadequate in preventing a range of potential unauthorized purchases.
+
+### Analyzing the Shortcomings of Spending Limits
+
+The results of the test reveal critical shortcomings in relying solely on spending limits as a security measure. Variations in product specifications—such as size or color changes—were not flagged as long as the total cost remained under the limit. For instance, a transaction involving a size swap from UK 9 to UK 10 for the same shoes was processed without alerting the system. Furthermore, transactions involving look-alike sellers or altered payment identifiers were also executed without triggering any alerts. This indicates that spending limits focus solely on monetary thresholds, neglecting essential details that could signify fraudulent activity.
+
+### Proposing a Multi-Faceted Approach: Detailed Order Comparisons
+
+To address the shortcomings of spending limits, a multi-faceted approach is essential. Implementing detailed order comparisons can provide a more robust framework for evaluating transactions. This involves checking every field of the order—such as product ID, merchant identity, payment details, and delivery addresses—against the approved parameters. For instance, if an AI agent attempts to process an order for "Running shoes" without specifying the exact variant ID, it could potentially allow unauthorized size swaps. By establishing a comprehensive validation process, AI agents can significantly reduce the risk of unauthorized purchases and enhance transaction security.
+
+### Technical Implementation: Setting Up Comprehensive Checks
+
+Implementing detailed order comparisons requires a systematic approach to integrate validation checks within the AI agent's transaction workflow. Developers can utilize tools like Node.js to create a set of rules that define acceptable order parameters. Below is a code snippet demonstrating how to set up a validation system using the `@thewavly/mcp` package:
+
+```javascript
+npm install @thewavly/mcp@0.4.0
+
+node --input-type=module -e '
+import { readRules, readPurchase, evaluateRules, decide } from "@thewavly/mcp/sandbox.mjs";
+
+const rules = readRules({
+  items: ["RUN-WHT-UK9"],
+  max_amount_paise: 400000,
+  max_quantity: 1,
+  merchants: ["StrideKart"],
+  payees: ["stridekart@okhdfc"],
+  deliver_to: "560102"
+});
+
+const order = {
+  item: "Running shoes",
+  item_id: "RUN-WHT-UK9",
+  amount_paise: 349900,
+  quantity: 1,
+  merchant: "StrideKart",
+  payee: "stridekart@okhdfc",
+  deliver_to: "560102"
+};
+
+// Evaluate changes against established rules
+for (const change of [
+  {},
+  { item_id: "RUN-WHT-UK10" },
+  { item_id: "RUN-BLK-UK9" },
+  { item_id: "RUN-BLK-UK10" },
+  { merchant: "StrideKart Official" },
+  { payee: "stridekart@okhdfcc" },
+  { deliver_to: "560103" },
+  { amount_paise: 429900 }
+]) {
+  console.log(JSON.stringify(change), decide(evaluateRules(rules, readPurchase({ ...order, ...change }))));
+}
+'
+```
+
+This implementation checks for various changes against the established rules, allowing the AI agent to make informed decisions about whether to proceed with a transaction or halt it based on discrepancies.
+
+### Challenges in Implementing Enhanced Guardrails
+
+While the proposed enhancements present a more secure framework for AI agent transactions, several challenges may arise during implementation. One significant hurdle is the complexity of defining comprehensive rules that account for all possible variations in transactions. For example, how do you account for legitimate changes in product specifications that a user might approve? Additionally, maintaining performance and scalability can be challenging, especially as the volume of transactions increases.
+
+### Modular Rule Management: A Solution to Complexity
+
+To mitigate these issues, developers can adopt a modular approach to rule management, allowing for easier updates and modifications as new threats are identified. By breaking down rules into manageable components, developers can ensure that the system remains flexible and adaptable. Furthermore, leveraging machine learning algorithms can enhance the system's ability to adapt and learn from past transactions, improving its accuracy over time. For instance, a machine learning model could analyze historical transaction data to identify patterns of unauthorized purchases, thereby informing future rule adjustments.
+
+### The Importance of User Education and Transparency
+
+In addition to technical measures, educating users about the risks associated with AI agent transactions is crucial. Users should be informed about the importance of monitoring their transactions and understanding the safeguards in place. Transparency in how AI agents operate can foster trust and encourage users to engage more actively in their transaction processes. For example, providing users with a summary of the checks performed before a transaction is executed can enhance their confidence in the system.
+
+### Conclusion: The Future of AI Agent Transactions
+
+As AI agents continue to evolve and play an integral role in e-commerce, the need for robust safeguards becomes increasingly critical. Spending limits, while valuable, are insufficient on their own to ensure transaction integrity. A comprehensive approach that includes detailed order comparisons and dynamic rule evaluation can significantly enhance the security of AI agent transactions. By adopting these measures, developers can better protect users from unauthorized purchases and foster trust in AI-driven e-commerce solutions.
+
+In summary, the future of AI agent transactions hinges on the ability to implement sophisticated guardrails that go beyond simple spending limits. Embracing a multi-faceted approach will not only safeguard transactions but also pave the way for more advanced and secure AI systems in the e-commerce landscape.
+
+---
+
+## 📌 About This Article
+
+Enjoyed this article? Share your thoughts in the comments below. Found it useful? Subscribe for weekly technical deep-dives.
+
+**Source:** [Read the original discussion](https://dev.to/thewavly/a-spending-limit-let-6-of-7-wrong-ai-agent-orders-through-heres-the-test-36d0)
+
+---
+
+<SocialShare title="Beyond Spending Limits: A Comprehensive Approach to Safeguarding AI Agent Transactions" slug="beyond-spending-limits-a-comprehensive-approach-to-safeguarding-ai-agent-transactions" />
+
+---
+
+## 💬 Join the Conversation
+
+Have thoughts on this? Questions or insights to share?
+
+> 💡 **Note:** Sign in with GitHub to leave a comment. It's free and takes 10 seconds.
+
+<GiscusComments />
+
+---
+
+<Newsletter
+  title="🚀 Stay Updated"
+  description="Get weekly insights on technology and innovation delivered to your inbox"
+  buttonText="Subscribe"
+  theme="secondary"
+/>
