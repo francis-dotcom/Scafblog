@@ -1,0 +1,324 @@
+---
+slug: optimizing-ai-agent-performance-with-opentelemetry-tracing
+title: "Optimizing AI Agent Performance with OpenTelemetry Tracing"
+authors: [francis]
+tags: [ai, observability, opentelemetry, grafana]
+date: 2026-12-27T12:19:44.880Z
+description: "A customer asks your AI support bot: "Where is my order #ORD-4821, and what is your return policy?" — and waits over a second for an answer.
+that latency went up, yet it cannot show which internal step caused the wait: embeddings, the vector database, the order-lookup API, a hidden retry, or the LLM itself.
+In this hands-on lab, we simulate a RAG-enabled customer support AI agent. No real LLM, vector database, or paid API is required. The AI operations are simulated with realistic delays, predefined policy documents, and synthetic token estimates, while the OpenTelemetry traces, Grafana Alloy pipeline, Tempo storage, and Grafana visualizations are 100% real (Lab 18 on GitHub).
+Module 5: LLM & AI Observability (Lesson 2 of 4) • Series: Grafana & Observability: Zero to Production — Missed Part 17 (the previous lesson)? Catch up on LLM Metrics, TTFT & Token Cost Dashboard in Grafana.
+TL;DR
+Problem: Metrics show total latency across requests, not which RAG step, tool call, or retry slowed down one user's answer.
+Solution: Wrap each step in an OpenTelemetry span aligned with selected GenAI attribute conventions, ship through Grafana Alloy to Tempo, and query with TraceQL.
+Quickstart: Clone grafana-observability-labs, open labs/18-llm-tracing-rag-otel-tempo, run docker compose up --build, verify /health and /ready, then run python traffic.py --count 12 --mode mixed.
+Key pitfall: Never use count() > 1 on execute_tool to detect retries (a healthy agent can legitimately call multiple tools) — filter explicitly on span.tool.retry_attempt > 1.
+Before looking at any code or YAML, trace one everyday support question:
+"Where is my order #ORD-4821, and can I return it?"
+Customer asks a question through your web app or API (POST /ask).
+Embeddings: Turn the text question into numbers representing its meaning.
+Vector retrieval: Search your company's policy documents to pull the return policy.
+Tool calling: Call an order service (lookup_order_status) to fetch live delivery status.
+LLM generation: Combine the question, retrieved docs, and order status into a clear reply.
+Customer receives the answer: "Order #ORD-4821 status is 'delivered'. Returns are accepted within 30 days."
+
+
+
+If you come from SolarWinds or classic infrastructure monitoring, here is the mental shift:
+Metrics tell you that latency increased across many requests (like CPU or response-time graphs).
+Logs record individual events and error messages.
+Traces show the exact step-by-step timeline for one request—so you immediately see whether the vector DB, an external API retry, or the LLM caused the delay.
+LLM: An AI model that understands and generates text.
+RAG (Retrieval-Augmented Generation): Giving an AI model relevant company documents before it answers, helping reduce hallucinations and keep answers grounded in your data.
+Embedding: A list of numbers representing the meaning of text so computers can compare similarity.
+Vector retrieval: Finding matching document chunks by comparing those embeddings.
+AI agent: An AI-powered workflow that performs steps and uses external tools to complete a goal.
+Tool calling: Letting the AI invoke a function or API (like lookup_order_status) to fetch live facts.
+Trace: The complete recorded journey of a single user request.
+Span: One timed operation inside that trace (for example, retrieval or chat).
+Waterfall: A stacked timeline showing when each span started, ended, and whether it failed.
+OpenTelemetry (OTel): An open standard and SDK toolkit for generating telemetry without vendor lock-in.
+OTLP: OpenTelemetry's standard protocol for transporting telemetry between apps, collectors, and backends.
+Grafana Alloy: The telemetry collector that receives, protects memory on, batches, and forwards OTLP traces.
+Grafana Tempo: The backend that stores and searches distributed traces.
+TraceQL: Tempo's query language for finding traces that match specific spans, durations, errors, or attributes.
+PII: Personally identifiable information, such as names, emails, SSNs, or account numbers.
+Opt-in: Disabled by default—you must deliberately turn a feature on (like CAPTURE_CONTENT=true).
+
+Lab 18 RAG and Agent OpenTelemetry Pipeline
+Inside one support question, the parent invoke_agent span wraps four child steps—and during a tool timeout, you spot both the failed attempt and the retry side by side:
+
+RAG and Agent Span Waterfall Lifecycle
+app/app.py)
+
+
+Inside labs/18-llm-tracing-rag-otel-tempo, app/app.py runs four simulated scenarios (normal, slow_retrieval, slow_tool, and tool_error with automatic retry) and captures metadata only by default (CAPTURE_CONTENT=false) (full file):
+Uses current deployment.environment.name (replacing deprecated deployment.environment) and gen_ai.provider.name (replacing legacy gen_ai.system). Note that "simulator" is a custom synthetic provider name for this key-free lab.
+Uses gen_ai.data_source.id, gen_ai.retrieval.top_k, and a string array rag.doc_ids on the retrieval span, plus a unique gen_ai.tool.call.id per call.
+Keeps custom preview capture out of the reserved gen_ai.* namespace (rag.input.preview only when CAPTURE_CONTENT=true; the official OTel opt-in attribute is gen_ai.input.messages).
+
+
+
+# app/app.py (excerpt — full file on GitHub)
+with active_tracer.start_as_current_span("execute_tool lookup_order_status") as tool:
+    tool.set_attribute("gen_ai.operation.name", "execute_tool")
+    tool.set_attribute("gen_ai.tool.name", "lookup_order_status")
+    tool.set_attribute("gen_ai.tool.call.id", f"call_{uuid.uuid4().hex[:8]}")
+    tool.set_attribute("tool.retry_attempt", attempt)
+
+    if scenario == "tool_error" and attempt == 1:
+        exc = UpstreamTimeoutError("order-service timed out after 250ms")
+        tool.record_exception(exc)
+        tool.set_status(Status(StatusCode.ERROR, str(exc)))
+        tool.set_attribute("error.type", "UpstreamTimeoutError")
+        continue  # Retries and emits a second execute_tool span (attempt 2)
+
+Note on OpenTelemetry compliance & span counts: This lab is aligned with selected OpenTelemetry GenAI semantic conventions, not every optional field. Because the simulator runs locally, manual spans default to SpanKind.INTERNAL (real external embedding, vector DB, and LLM API calls use SpanKind.CLIENT, while incoming FastAPI requests use SpanKind.SERVER). Likewise, our tool retry loop emits simplified per-attempt sibling spans for easy visualization; in production, conventions often wrap retries inside one logical execute_tool parent span.
+A normal background trace emits 5 application spans starting at invoke_agent support-rag-agent. When you send requests through traffic.py, FastAPI auto-instrumentation wraps the call in a POST /ask root span plus extra HTTP receive/send spans (10 spans total on a retried tool_error trace).
+On shutdown, FastAPI's lifespan handler calls _tracer_provider.shutdown() so BatchSpanProcessor flushes buffered spans cleanly before the container exits.
+config.alloy)
+
+
+config.alloy receives OTLP traces on ports 4317 (gRPC) and 4318 (HTTP), applies memory_limiter with explicit spike_limit, batches spans, and exports to Tempo (full file):
+// config.alloy (excerpt — full file on GitHub)
+otelcol.processor.memory_limiter "default" {
+  check_interval = "1s"
+  limit          = "256MiB"
+  spike_limit    = "64MiB"  // Soft limit 192MiB; reduces OOM risk (not absolute immunity)
+  output {
+    traces = [otelcol.processor.batch.default.input]
+  }
+}
+
+Ensure local ports 3000, 3200, 4317, 4318, 8000, and 12345 are free (stop earlier labs first if needed), then run:
+docker compose up --build
+
+Open a second terminal in labs/18-llm-tracing-rag-otel-tempo and verify readiness before sending traffic:
+docker compose ps
+
+
+
+
+Service
+Readiness URL
+
+
+
+
+Agent API health
+http://127.0.0.1:8000/health
+
+
+Tempo readiness
+http://127.0.0.1:3200/ready
+
+
+Alloy live graph
+http://127.0.0.1:12345
+
+
+Grafana UI
+http://127.0.0.1:3000
+
+
+
+Now send a mixed burst of all 4 scenarios (on Windows, use py if python is unavailable):
+python traffic.py --count 12 --mode mixed
+
+# Verify span structure, trace IDs, retry recovery, and privacy locally:
+docker compose exec app python -m unittest -v test_tracing.py
+
+When finished, use docker compose down to keep stored traces in the named Tempo volume, or docker compose down -v to delete the volume and all local traces.
+Running Lab 18 live on Docker Desktop passed all 4/4 InMemorySpanExporter unit tests inside the container (0.088s), returned matching live traces across all 4 TraceQL panels, and captured this real tool_error trace waterfall (88fd5f9e54dc7535bef3bf59a2af3aa8):
+
+Live Grafana Tempo waterfall for trace 88fd5f9e54dc7535bef3bf59a2af3aa8 (759.89ms total, 10 spans)
+Look at what an SRE spots in 3 seconds:
+The overall HTTP request (POST /ask) returned successfully in 759.89ms, hiding the internal failure from basic uptime checks.
+Embeddings (71.38ms) and vector retrieval (88.67ms) were healthy.
+The red ! marker on the first execute_tool lookup_order_status span immediately exposes a 232.29ms timeout (UpstreamTimeoutError).
+Right underneath it, retry attempt 2 succeeded cleanly in 117.73ms, followed by chat gpt-4o-mini (247.15ms).
+All 4 panels in the provisioned dashboard (http://127.0.0.1:3000/d/lab18-rag-agent-tracing) scope queries by resource.service.name = "rag-agent-api" so unrelated services sharing Tempo do not pollute your results. (Remember: Tempo's trace table displays the **total trace duration—click any Trace ID to inspect the specific span duration in the waterfall.)
+1. Slow vector retrieval (> 400ms):
+{ resource.service.name = "rag-agent-api" && span.gen_ai.operation.name = "retrieval" && duration > 400ms }
+
+2. Slow tool calls (> 400ms):
+{ resource.service.name = "rag-agent-api" && span.gen_ai.operation.name = "execute_tool" && duration > 400ms }
+
+3. Failed tool spans (errors):
+{ resource.service.name = "rag-agent-api" && span.gen_ai.operation.name = "execute_tool" && status = error }
+
+4. Retried tool calls (retry attempt > 1):
+{ resource.service.name = "rag-agent-api" && span.gen_ai.operation.name = "execute_tool" && span.tool.retry_attempt > 1 }
+
+Why not count() > 1? A query like { span.gen_ai.operation.name = "execute_tool" } | count() > 1 triggers on any trace with two or more tool spans—even a healthy agent that checks order status, delivery date, and refund eligibility once each. Filtering on span.tool.retry_attempt > 1 catches genuine retries.
+
+
+
+Part 17: Prometheus Metrics
+Part 18: Tempo Traces
+
+
+
+
+How many tokens are used overall?
+Which specific step consumed tokens?
+
+
+What is total estimated LLM spend?
+Which individual requests drove that cost?
+
+
+Is response time trending slower?
+Which exact span caused the delay?
+
+
+
+Keep two FinOps nuances in mind: token counts in Lab 18 are synthetic estimates (use provider-reported usage for production billing and avoid double-counting tokens on parent + child spans), and retrying an external tool adds tool latency/cost, whereas extra LLM model calls add token cost.
+Treating truncation as redaction: Slicing a prompt (question[:120]) is not anonymization—PII can appear in the first 120 characters, inside tool arguments, doc IDs, or exception messages. Keep CAPTURE_CONTENT=false by default and scrub sensitive fields at the SDK and collector layers.
+Querying legacy attribute names: Older tutorials query gen_ai.system or deployment.environment; modern OpenTelemetry conventions use gen_ai.provider.name and deployment.environment.name.
+Skipping tracer_provider.shutdown() or memory_limiter: Missing shutdown drops buffered spans on container exit; missing memory_limiter increases the chance of collector OOM kills during trace bursts.
+Expecting exact 5 spans via HTTP: Background traces emit 5 application spans; FastAPI auto-instrumentation adds HTTP server/receive/send spans on POST /ask requests.
+Lock down Grafana & transport: Set GF_AUTH_ANONYMOUS_ENABLED=false (re-enables login), enforce TLS between apps, Alloy, and Tempo, and restrict access to trace data.
+Use smart sampling: This lab records 100% of local traces. In production, head sampling decides at request start, while tail sampling (Part 12) inspects completed traces to prioritize errors and slow requests (note: even tail sampling cannot guarantee 100% capture under extreme memory/load pressure).
+Plan Tempo storage & retention: Replace local /var/tempo disk with S3/GCS/Azure Blob storage. Compaction-based block_retention (set to 1h here) governs block cleanup during compaction—it is not an exact per-trace 60-minute stopwatch.
+Q: If Part 17 already tracks LLM latency, why add tracing?
+A: Metrics answer "Are we slow?" across thousands of requests. Traces answer "Which exact step—embedding, vector DB, tool retry, or LLM—made THIS request slow?"
+Q: Do I have to hand-write spans for real OpenAI or LangChain apps?
+A: Usually not! Open-source libraries like OpenLLMetry (by Traceloop) auto-instrument OpenAI, Gemini, LangChain, and LlamaIndex—you just add manual spans around your own custom business logic.
+Q: Why keep CAPTURE_CONTENT=false in production?
+A: Prompts, retrieved docs, tool arguments, and exceptions can all contain PII or secrets. Metadata (token counts, doc IDs, status, latency) solves most debugging safely; enable redacted capture only when strictly required and approved.
+Q: How do you spot retries without false positives from multi-tool agents?
+A: Instrument a tool.retry_attempt counter (or nest retries under one logical execute_tool span) and query span.tool.retry_attempt > 1 in TraceQL instead of simply counting total execute_tool spans.
+In Part 19 (LLM Logs, Error Tracking & PII Redaction in Grafana Loki), we'll pair traces with structured logs—catching 429 rate limits, truncated replies, and automatically scrubbing emails/tokens before logs reach Loki.
+Why I built this lab: As teams move from single chatbots to multi-step RAG and agents, debugging stops being "why is this endpoint slow?" and becomes "which tool call or retrieval step silently retried?"
+Are you tracing AI agents with OpenTelemetry/Tempo, Langfuse, or another tool today? Share what worked for you in the comments!
+Lab 18 Source Code on GitHub
+OpenTelemetry GenAI Semantic Conventions Repository
+Grafana Tempo TraceQL Documentation
+Grafana Alloy v1.5 otelcol.processor.memory_limiter Reference
+OpenLLMetry (OpenTelemetry Auto-Instrumentation for LLMs)..."
+image: /img/blog/generated/optimizing-ai-agent-performance-with-opentelemetry-tracing-cover.svg
+---
+ 
+<!--truncate-->
+ 
+import SocialShare from "@site/src/components/SocialShare";
+import GiscusComments from "@site/src/components/GiscusComments";
+import Newsletter from "@site/src/components/Newsletter";
+
+![Optimizing AI Agent Performance with OpenTelemetry Tracing](/img/blog/generated/optimizing-ai-agent-performance-with-opentelemetry-tracing-cover.svg)
+
+*Photo credit: Scafblog automation*
+
+
+### The Observability Imperative for AI Agents
+
+As AI agents, particularly those deployed in customer support, evolve in complexity, the demand for effective observability becomes paramount. Observability enables engineers to dissect the performance of these systems, allowing for a granular understanding of their components' behaviors. Latency issues can arise from various sources, such as embedding processes, vector database queries, or external API calls. Without the ability to trace these operations, identifying the root cause of delays becomes a tedious and inefficient process, often leading to a subpar user experience.
+
+### Unpacking RAG-Enabled AI Agent Architectures
+
+Retrieval-Augmented Generation (RAG) models significantly enhance AI capabilities by integrating external data sources into the generation process. In a typical customer support scenario, an AI agent performs several operations: embedding the user's query, retrieving relevant documents, invoking an order service, and generating a coherent response. Each of these steps introduces potential latency, necessitating a thorough understanding of the architecture of RAG-enabled AI agents. This comprehension allows engineers to effectively apply observability tools like OpenTelemetry to monitor and optimize performance across the workflow.
+
+### OpenTelemetry: A Standardized Tracing Framework
+
+OpenTelemetry is an open-source observability framework that provides a standardized approach to collecting, processing, and exporting telemetry data. It empowers developers to instrument their applications, facilitating detailed tracing of requests across distributed systems. By implementing OpenTelemetry, engineers can create spans—representing individual operations within a trace—capturing the timing and metadata associated with each component of an AI agent’s workflow. This granular visibility is essential for diagnosing performance bottlenecks and ensuring that the system operates efficiently.
+
+### Configuring OpenTelemetry with Grafana Tempo
+
+Integrating OpenTelemetry with Grafana Tempo involves a series of steps to ensure a seamless flow of telemetry data. The first step is to instrument the application using the OpenTelemetry SDK, where developers define spans for each significant operation within the AI agent's workflow. Once the application is instrumented, telemetry data can be sent to a collector, such as Grafana Alloy, which processes and forwards this data to Grafana Tempo for storage and analysis. Below is a sample configuration for the OpenTelemetry Collector:
+
+```yaml
+# Example configuration for OpenTelemetry Collector
+receivers:
+  otlp:
+    protocols:
+      grpc:
+      http:
+
+processors:
+  batch:
+
+exporters:
+  tempo:
+    endpoint: "tempo:3200"
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [tempo]
+```
+
+### Implementing Detailed Spans in the AI Workflow
+
+To effectively implement spans in the AI agent's workflow, developers must wrap each critical operation with a span. For example, when the agent processes a user query, spans can be created for the embedding step, the document retrieval, and the API call to fetch order status. This structured approach allows for a detailed timeline of operations, making it easier to pinpoint which specific step contributes to latency. Below is a code snippet illustrating this implementation:
+
+```python
+with tracer.start_as_current_span("embedding_query") as span:
+    # Code to embed the query
+    span.set_attribute("query.text", user_query)
+
+with tracer.start_as_current_span("retrieve_documents") as span:
+    # Code to retrieve documents
+    span.set_attribute("documents.retrieved", document_count)
+
+with tracer.start_as_current_span("fetch_order_status") as span:
+    # Code to fetch order status
+    span.set_attribute("order.id", order_id)
+```
+
+### Analyzing Trace Data to Identify Performance Bottlenecks
+
+Once tracing is implemented, the next step is to analyze the trace data to uncover performance bottlenecks. Utilizing Grafana Tempo, engineers can visualize the trace data and examine the duration of each span. For instance, if the trace indicates that the "retrieve_documents" span consistently exceeds expected duration thresholds, it may signal issues with the vector database or the retrieval logic. By focusing on specific spans, teams can prioritize optimizations that will yield the most significant performance improvements.
+
+### Real-World Case Study: Diagnosing Latency Issues
+
+Consider a real-world scenario where an AI agent is tasked with responding to a customer inquiry about order status. Upon tracing the request, it becomes evident that while the embedding and document retrieval processes are efficient, the call to the order service experiences a timeout, triggering a retry. Analyzing the trace provides insights into the exact timing of the timeout and the subsequent retry, allowing engineers to investigate the order service's performance directly. This level of insight is invaluable for maintaining high service reliability and enhancing user satisfaction.
+
+### Best Practices for Sustaining Observability in Production
+
+Maintaining observability in production environments requires adherence to best practices. Implementing sampling strategies is crucial to avoid overwhelming telemetry systems with excessive data. Smart sampling techniques can help capture only the most relevant traces, focusing on those exhibiting errors or significant latency. Additionally, it is imperative to ensure that sensitive information is not captured in traces, particularly in compliance with privacy regulations. Setting the capture content feature to false by default is a recommended practice to prevent accidental exposure of personally identifiable information (PII).
+
+### Addressing Privacy Concerns in Tracing Data
+
+While the benefits of tracing are substantial, it is essential to address privacy concerns associated with tracing data. Capturing detailed telemetry can inadvertently expose PII or sensitive information. Therefore, it is crucial to implement robust data handling practices. For instance, developers should ensure that any captured data is anonymized and that sensitive fields are scrubbed at the SDK and collector layers. Implementing a data redaction policy can further mitigate risks. By adhering to these practices, organizations can leverage the power of observability without compromising user privacy.
+
+### The Implications of Enhanced Observability for AI Development
+
+The transition towards enhanced observability using tools like OpenTelemetry has profound implications for AI development. It fosters a culture of accountability and continuous improvement, as teams can now proactively identify and address performance issues. Moreover, the insights gained from tracing can inform architectural decisions, guiding the design of more efficient AI agents. As the complexity of AI systems continues to grow, the ability to trace interactions and diagnose issues will be critical for maintaining a competitive advantage in the market.
+
+### Conclusion: The Future of Observability in AI Systems
+
+As AI agents become increasingly integral to customer support and other applications, the demand for robust observability frameworks will only intensify. OpenTelemetry offers a powerful means to achieve this, enabling teams to trace requests through complex workflows and effectively identify bottlenecks. By adopting best practices and leveraging tools like Grafana Tempo, organizations can enhance the performance and reliability of their AI systems, ensuring they meet user expectations in an ever-evolving landscape. Ultimately, the future of AI observability lies in the ability to understand and optimize every aspect of these complex systems, paving the way for more intelligent and responsive applications.
+
+---
+
+## 📌 About This Article
+
+Enjoyed this article? Share your thoughts in the comments below. Found it useful? Subscribe for weekly technical deep-dives.
+
+**Source:** [Read the original discussion](https://dev.to/_prashantsingh/tracing-rag-agents-in-grafana-tempo-with-opentelemetry-1bbj)
+
+---
+
+<SocialShare title="Optimizing AI Agent Performance with OpenTelemetry Tracing" slug="optimizing-ai-agent-performance-with-opentelemetry-tracing" />
+
+---
+
+## 💬 Join the Conversation
+
+Have thoughts on this? Questions or insights to share?
+
+> 💡 **Note:** Sign in with GitHub to leave a comment. It's free and takes 10 seconds.
+
+<GiscusComments />
+
+---
+
+<Newsletter
+  title="🚀 Stay Updated"
+  description="Get weekly insights on technology and innovation delivered to your inbox"
+  buttonText="Subscribe"
+  theme="secondary"
+/>
