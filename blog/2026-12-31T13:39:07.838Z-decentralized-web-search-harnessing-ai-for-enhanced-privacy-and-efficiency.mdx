@@ -1,0 +1,236 @@
+---
+slug: decentralized-web-search-harnessing-ai-for-enhanced-privacy-and-efficiency
+title: "Decentralized Web Search: Harnessing AI for Enhanced Privacy and Efficiency"
+authors: [francis]
+tags: [ai, decentralized, web search, flooding-web-search]
+date: 2026-12-31T13:39:07.839Z
+description: "On December 31, 2026, I released v0.1.0 of flooding-web-search, an open-source web search network with no central search server. Each participant keeps a small index on their own machine. When you search, the query travels to other people's indexes and the answers come back to you.
+You don't need an account, and you don't need to open a port on your router. AI agents can use it through MCP. It's written in Go and licensed under AGPL-3.0.
+Read this before you try it: strangers' computers receive your search terms in readable form. This is not a private search tool. Keep personal and work information out of your queries. There's a full section on this below.
+Decentralized web search already exists. YaCy has been doing it for years and still shipped a new release in 2026. Its peers share a word index through a DHT (distributed hash table).
+The part that bothered me was the network setup. According to the YaCy FAQ, a peer that others can't reach is a "Junior". To become a "Senior", you open port 8090 in your firewall, forward it on your router, or set up an SSH tunnel. Juniors can still contribute index data, so they aren't shut out. But I wanted a home PC behind NAT to be the normal case.
+SearXNG is a great self-hosted metasearch engine, but the answers come from the search services behind it. When an agent fires off many searches in a row, those services can start refusing. SearXNG even has a setting for how long to suspend an engine after "Too many requests", and the default is 3600 seconds.
+An index that people pool together gives agents one more route. I think of this as an extra option, not a replacement for the search engine you use now.
+There are two kinds of participants. Peers are ordinary machines, usually behind NAT. Relays are peers with a public address.
+ your PC ──┐                        ┌── peer (its own index)
+           ├── relay A ── relay B ──┤
+ peer ─────┘                        └── peer (its own index)
+
+ Every PC dials OUT to a relay over a WebSocket.
+ Queries and results travel over that open connection.
+
+A search goes like this:
+Your peer searches its own index.
+At the same time, it sends the query to the relays it's connected to.
+Relays pass the query to their connected peers and to other relays.
+Each peer that shares its index answers from that index, and results return through the relays.
+Your peer removes duplicates and ranks what came back.
+Only relays forward queries. Your home PC never passes someone else's search along to a third person. And because your PC makes the outgoing connection, there's nothing to configure on the router.
+The index covers URLs, titles, descriptions, and categories. It doesn't include the text of the pages.
+If you remember Gnutella, you may already be worried. A 2003 SIGCOMM paper explained why query flooding scales badly: the load on every node grows with the total number of queries.
+So the flooding here has limits. A query makes 2 relay-to-relay hops by default and never more than 3. The whole search has a 3-second deadline by default. If the same query arrives by a second path, it isn't processed again.
+The price is coverage. A search reaches only part of the network, so no result doesn't mean the page isn't there. The limits also don't make the scaling problem disappear. How this behaves with many more participants is something I still have to find out.
+Peers hold different indexes, so their BM25 scores can't be compared directly. I merge results by position instead, using Reciprocal Rank Fusion.
+Open membership also means someone will try to cheat. Keys are free, so one person can run a hundred "peers". Two things push back:
+Repeats don't add up. You can list the peers you trust. All the others together get a single vote per URL, however many of them return it.
+Results are signed. Your peer can check which peer a result came from and that no relay changed it on the way.
+A signature tells you nothing about whether the content is true. And if you haven't listed any trusted peers, someone who floods you with many different URLs can still crowd the top results. That one isn't solved.
+Freenet 1.0, which I covered here a few days ago, also avoids central servers, but it's a platform for apps and not a search engine.
+
+
+
+
+flooding-web-search
+YaCy
+Freenet 1.0
+
+
+
+
+Main job
+Web search
+Web search
+Platform for apps and data
+
+
+What gets distributed
+The query; each peer keeps its own index
+A word index, shared through a DHT
+Keys and values, stored across the network
+
+
+Joining from behind NAT
+Outgoing connection to a relay
+Open or forward a port to become Senior; Juniors can contribute
+Different role, so not compared here
+
+
+
+Not copying the index has a downside. When a peer goes offline, anything only that peer had disappears from search.
+git clone https://github.com/chinng-inta/flooding-web-search.git
+cd flooding-web-search/deploy/quickstart
+cp config.example.yaml config.yaml
+docker compose up -d
+docker compose exec fws fws status
+docker compose exec fws fws search -q climate
+
+The example config already lists three public relays, in the US, Tokyo, and the UK. The UK one is a backup and may stop without notice. If connections in the status output is 1 or more, you're on the network.
+This setup is search-only (serve: false), so nothing in your index is shared. If you'd rather skip Docker, there are Linux, Windows, and macOS binaries on the Releases page.
+Some things to expect as an English speaker:
+The docs and log messages are in Japanese for now. The commands and config keys are in English.
+The first start downloads a Japanese dictionary of about 12 MB from GitHub. It's needed for Japanese word segmentation.
+The English index is tiny. While writing this, I searched for climate and got two results: an EU regulation proposal and the BBC home page. A search for linux, limited to English pages, returned nothing.
+With the Docker setup running, add this to your agent's MCP config, using the absolute path to your compose.yaml:
+{
+  "mcpServers": {
+    "fws": {
+      "command": "docker",
+      "args": [
+        "compose", "-f",
+        "/path/to/flooding-web-search/deploy/quickstart/compose.yaml",
+        "exec", "-T", "fws", "fws", "mcp"
+      ]
+    }
+  }
+}
+
+Don't drop the -T, or the agent won't be able to talk to the server.
+The agent gets two tools: search and list_categories. Here's one result from my climate search, with the peer's key shortened:
+{
+  "title": "BBC Home | Breaking News, World News, US News, Sports, Business, Innovation, Climate, Culture, Travel, Video & Audio",
+  "url": "https://www.bbc.com/",
+  "lang": "en-gb",
+  "categories": ["/World"],
+  "peer_id": "ed25519:fyOo…",
+  "trusted": false
+}
+
+There's no page text in there. If the agent wants to read the page, it has to fetch the URL some other way.
+Treat results as untrusted input. Participants write the titles and descriptions themselves, so a result can contain a prompt injection. Don't let an agent that reads these results do anything risky without asking you first.
+I've also added an agent skill (SKILL.md) that explains how to pick search terms, what to leave out, and how to read the results. It's on the main branch but isn't part of v0.1.0.
+To share, set serve: true, restart, and load a JSONL file with one page per line:
+{"url":"https://example.com/post","title":"Post title","lang":"en"}
+
+You can write that file yourself or build it with the included crawler, fws crawl, which follows robots.txt. The getting started guide has the commands.
+Anything you share can show up in anyone's search. Leave out internal pages and pages you've only given to people who have the link.
+Connections to the public relays use TLS, but a peer has to read your query to answer it. This is who sees what:
+
+
+
+Who
+Your search terms
+You
+
+
+
+
+Relays you connect to
+Yes
+Your public key and IP address
+
+
+Relays further away, and peers that share an index
+Yes
+Not passed on to them directly
+
+
+
+Don't search for names, addresses, health issues, work information, or anything else you wouldn't say to a stranger.
+Nothing in the protocol can guarantee that a peer doesn't store your query.
+Agents sometimes put parts of your conversation into a search. Don't give them this tool for confidential work.
+Content. The network is only as useful as the indexes people bring. I think the realistic first use is people who know a subject well sharing an index for it.
+Peer discovery. Relays are listed by hand in the config file.
+Smarter routing. Queries aren't yet sent to peers based on topic.
+Independent relays. Anyone can run one, but today the network leans heavily on the three public ones. For a search network with "no center", that's a real weakness.
+If you know a subject well, an English index on it would make a visible difference right now. Bugs and ideas are welcome in GitHub Issues.
+If you could add one niche index to a shared search network, what would it cover?
+Sources: flooding-web-search · Privacy notes (Japanese) · MCP setup (Japanese) · YaCy FAQ · SearXNG search settings · Freenet FAQ · Making Gnutella-like P2P Systems Scalable · Reciprocal Rank Fusion
+This article was drafted with an AI assistant (Claude), and I reviewed it before publishing...."
+image: /img/blog/generated/decentralized-web-search-harnessing-ai-for-enhanced-privacy-and-efficiency-cover.svg
+---
+ 
+<!--truncate-->
+ 
+import SocialShare from "@site/src/components/SocialShare";
+import GiscusComments from "@site/src/components/GiscusComments";
+import Newsletter from "@site/src/components/Newsletter";
+
+![Decentralized Web Search: Harnessing AI for Enhanced Privacy and Efficiency](/img/blog/generated/decentralized-web-search-harnessing-ai-for-enhanced-privacy-and-efficiency-cover.svg)
+
+*Photo credit: Scafblog automation*
+
+
+### The Shift Towards Decentralized Web Architectures
+
+The web search landscape is undergoing a significant transformation, moving away from centralized models dominated by a few large entities. Decentralized web search systems, such as flooding-web-search, exemplify this evolution by enabling users to contribute to a shared index without reliance on a central server. This shift not only democratizes data access but also introduces complexities in search query processing and result retrieval, necessitating a deeper examination of the underlying architecture.
+
+### Understanding the Flooding-Web-Search Architecture
+
+Flooding-web-search operates on a peer-to-peer (P2P) model, where each participant maintains a local index of web pages. When a user submits a search query, it is broadcast to connected relays, which propagate the query to other peers. This architecture is particularly advantageous for users behind Network Address Translation (NAT), as it eliminates the need to configure router settings. Each peer's index comprises URLs, titles, descriptions, and categories, but notably excludes full page text, limiting the scope of search results to metadata. This design choice is crucial for maintaining efficiency in a distributed system while also raising questions about completeness and coverage.
+
+### AI Agents: Enhancing Search Capabilities
+
+The integration of AI agents into decentralized search systems like flooding-web-search presents exciting possibilities for improving search efficiency and personalization. AI agents can analyze user queries, optimize search paths, and refine results based on historical interactions. For example, an AI agent could prioritize results from peers that have consistently provided high-quality responses or filter out duplicates to enhance user experience. By leveraging the decentralized architecture, these agents can operate independently of a central authority, thus enabling more dynamic and personalized search experiences tailored to individual user preferences.
+
+### Privacy Risks in Decentralized Systems
+
+Despite the advantages of decentralized search, significant privacy concerns must be addressed. In flooding-web-search, search queries are transmitted in plaintext to relays and peers, meaning participants must exercise caution regarding the information they submit. Users are advised to avoid sharing personal information, as there is no inherent privacy protection within the system. This starkly contrasts with traditional search engines, which often implement anonymization techniques to safeguard user data. To mitigate these risks, users should adopt best practices such as using pseudonyms, avoiding sensitive queries, and being mindful of the information they share.
+
+### Comparative Analysis: Flooding-Web-Search, YaCy, and SearXNG
+
+When comparing flooding-web-search to established decentralized systems like YaCy and SearXNG, several key differences emerge. YaCy utilizes a Distributed Hash Table (DHT) to share a word index among peers, allowing for more comprehensive query coverage but requiring users to manage port forwarding to become fully functional "Senior" peers. In contrast, flooding-web-search simplifies the onboarding process by enabling peers behind NAT to contribute without additional configuration. SearXNG, while effective as a metasearch engine, relies on external search services, making it vulnerable to rate limiting and query throttling. Each system presents unique trade-offs between accessibility, privacy, and performance, highlighting the importance of understanding the specific needs of users when choosing a decentralized search solution.
+
+### Addressing Scalability Challenges in Decentralized Search
+
+Scalability remains a critical challenge in decentralized search systems. Flooding-web-search employs a limited query propagation strategy, restricting the number of relay-to-relay hops to prevent overwhelming individual nodes. This design choice mitigates the scalability issues observed in earlier P2P systems like Gnutella, where query flooding led to increased load on all nodes. However, limiting the reach of queries may result in incomplete search results, as some peers may not be queried at all. Future iterations must explore smarter routing algorithms that dynamically adjust based on network conditions and peer availability to improve scalability and coverage.
+
+### Trust and Data Integrity in Decentralized Systems
+
+In decentralized systems, the integrity of search results hinges on the trustworthiness of peers. Flooding-web-search implements a mechanism where results are signed, allowing peers to verify the source of each result and ensuring that relays do not alter data in transit. However, this does not address the potential for malicious peers to flood the network with low-quality or misleading results. Users can mitigate this risk by maintaining a list of trusted peers, but this introduces additional overhead in managing peer relationships and assessing reliability. Establishing a robust reputation system could enhance trust and data integrity within the network.
+
+### Future Prospects for AI Integration in Decentralized Search
+
+The future of decentralized web search lies in the effective integration of AI technologies that enhance both search efficiency and user privacy. Potential advancements could include the development of federated learning models that allow AI agents to learn from decentralized data without exposing individual queries. Additionally, implementing differential privacy techniques could enable users to receive personalized search results while minimizing the risk of data leakage. As decentralized systems gain traction, collaboration between AI and distributed architectures will be crucial in addressing the inherent challenges of privacy and data integrity.
+
+### Best Practices for Privacy in Decentralized Search Systems
+
+To navigate the privacy landscape in decentralized search systems effectively, users should adopt several best practices. First, users should avoid entering sensitive information or identifiable queries, as the system does not guarantee anonymity. Second, employing encryption tools for sensitive communications can add an additional layer of security. Third, users should regularly review and adjust their privacy settings, including managing trusted peers and relays. Lastly, engaging with community discussions on privacy measures can help users stay informed about emerging threats and solutions.
+
+### Call to Action for Developers and Researchers
+
+The burgeoning field of decentralized web search presents a unique opportunity for developers and researchers to contribute to the evolution of search technologies. By engaging with projects like flooding-web-search, individuals can explore the intricacies of decentralized architectures and experiment with AI-driven enhancements. Developers are encouraged to focus on building robust privacy measures, optimizing query routing, and fostering community trust among peers. As the landscape of web search continues to evolve, collaborative efforts will be essential in shaping a more equitable and efficient digital information ecosystem.
+
+### Conclusion: Navigating the Decentralized Future
+
+In conclusion, the integration of AI agents into decentralized web search systems like flooding-web-search offers a promising yet complex landscape for exploration. While these systems provide significant advantages in user control and potential efficiency, they also raise critical privacy concerns that must be addressed. By understanding the architectural nuances and embracing collaborative development, the community can pave the way for a new frontier in web search that prioritizes both innovation and user privacy. Engaging with these systems not only empowers users but also fosters a more resilient and diverse digital information landscape.
+
+---
+
+## 📌 About This Article
+
+Enjoyed this article? Share your thoughts in the comments below. Found it useful? Subscribe for weekly technical deep-dives.
+
+**Source:** [Read the original discussion](https://dev.to/chinng_inta/i-built-a-p2p-web-search-you-can-join-from-behind-nat-and-plug-into-ai-agents-ceo)
+
+---
+
+<SocialShare title="Decentralized Web Search: Harnessing AI for Enhanced Privacy and Efficiency" slug="decentralized-web-search-harnessing-ai-for-enhanced-privacy-and-efficiency" />
+
+---
+
+## 💬 Join the Conversation
+
+Have thoughts on this? Questions or insights to share?
+
+> 💡 **Note:** Sign in with GitHub to leave a comment. It's free and takes 10 seconds.
+
+<GiscusComments />
+
+---
+
+<Newsletter
+  title="🚀 Stay Updated"
+  description="Get weekly insights on technology and innovation delivered to your inbox"
+  buttonText="Subscribe"
+  theme="secondary"
+/>
