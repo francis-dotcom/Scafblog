@@ -1,0 +1,175 @@
+---
+slug: creating-a-custom-mcp-server-for-ai-integration
+title: "Creating a Custom MCP Server for AI Integration"
+authors: [francis]
+tags: [ai, mcp, knowledge management, automation]
+date: 2027-01-02T12:47:24.161Z
+description: "Our studio's knowledge lives in an Obsidian vault: plain Markdown files on a Mac Studio, organized into categories, cross-linked with wikilinks. Several AIs work with us daily, and we wanted all of them reading from the same source instead of each holding a different, stale version of what we know.
+The bridge is a small MCP (Model Context Protocol) server we wrote ourselves — vault_mcp.py. This post covers what it does, the design decisions that mattered, and the parts we intentionally did not build.
+MCP is becoming the standard way for AI tools to call external capabilities. Codex and Antigravity both speak it; Claude's configuration can be pre-placed. Writing one server meant every compatible tool got vault access through the same interface, with the same rules.
+Why not an existing Obsidian MCP server? Partly fit — we wanted semantic search alongside file search, and an inbox pattern for writes. Partly trust: this server reads our business notes. A few hundred lines we wrote and can audit beat a dependency we can't. For a read-mostly tool over local files, custom is genuinely the simpler option.
+The server exposes exactly four capabilities:
+Vault search — keyword search across note titles and bodies, returning paths and snippets.
+Note reading — fetch a specific note by path.
+Semantic search — query a local memory engine (Supermemory, running on the same Mac) that has the vault ingested, for meaning-based retrieval when keywords fail.
+Inbox save — write a new note into an Inbox/ folder. That's the only write operation.
+That last one is a deliberate constraint. AIs can propose knowledge by dropping it in the inbox; a human (or a later, supervised process) files it into the real structure. No AI reorganizes the vault. No AI edits existing notes. The blast radius of a confused model is one new file in a folder we review.
+Some notes contain sensitive material — credentials references, private client details, a couple of AI-memory test notes with a passphrase. Those must never be returned to any AI client, no matter how the query is phrased.
+So exclusion is enforced in the server, not in prompts. Notes matching secret-looking patterns are skipped during search and refused on read. The model can't talk its way past it because the model never sees the content in the first place.
+If you build anything similar, put your safety rules in the server code. Prompt-level instructions are suggestions; code is policy.
+Keyword search over Markdown is fast and predictable — grep with manners. It handles "find the note about pricing psychology" perfectly.
+Semantic search earns its place on fuzzier queries: "what do we know about why discounts can hurt trust?" might not share keywords with the note that answers it. Having both, and letting the AI choose, works better than either alone.
+One honest limitation: our semantic layer's summary generation partially failed during a large ingest — extraction completed, but summary-memory generation errored on a chunk of documents. Search still works well enough that we left it. Not every imperfection needs a weekend.
+No write access to existing notes. Covered above; it's the big one.
+No network exposure. The server runs locally, over stdio, for tools on the same machine or tunneled to it. The vault is never served to the internet.
+No embeddings of our own. The memory engine handles that. Our server is a thin, auditable layer over files plus one local API.
+No clever ranking. Snippets and paths, honestly returned. The AI is good at deciding what's relevant; we don't need to outsmart it.
+Alongside the server sits a common AGENTS.md — who we are, how we work, where things live — placed at the vault root so every tool reads the same briefing. For AIs without MCP access (some chat apps still can't connect), the fallback is copy-pasting that context block. Less elegant, same information.
+Honest status: not literally every AI is connected. One desktop app needs a human to click "allow" for device access. A couple of chat products have no route in at all. "Most AIs, plus a fallback" is the truthful version, and it's still a massive improvement over re-explaining ourselves in every chat.
+Start with read-only search and note fetching — that's 80% of the value in an afternoon. Add the inbox write pattern when you trust it. Enforce exclusions in code. Keep the tool count small enough that you can describe the whole server in one breath.
+Your notes are an asset. MCP is how that asset starts working for every AI you use, instead of sitting in a folder only you can search.
+We're Velocity Lab, a video production and SNS operations studio in Fukuoka, Japan. We build AI workflow automation — knowledge systems, MCP tooling, content pipelines — for our own studio and for clients, including overseas teams entering Japan/Korea markets. Say hello.
+👉 Velocity Lab — video, SNS, and AI automation from Fukuoka..."
+image: /img/blog/generated/creating-a-custom-mcp-server-for-ai-integration-cover.svg
+---
+ 
+<!--truncate-->
+ 
+import SocialShare from "@site/src/components/SocialShare";
+import GiscusComments from "@site/src/components/GiscusComments";
+import Newsletter from "@site/src/components/Newsletter";
+
+![Creating a Custom MCP Server for AI Integration](/img/blog/generated/creating-a-custom-mcp-server-for-ai-integration-cover.svg)
+
+*Photo credit: Scafblog automation*
+
+
+### Understanding the Model Context Protocol (MCP)
+
+The Model Context Protocol (MCP) serves as a pivotal framework for facilitating interactions between AI tools and external knowledge bases. It standardizes the way AI agents access, retrieve, and manipulate data, promoting interoperability across diverse systems. The MCP's structured approach not only streamlines communication but also enhances the efficiency of knowledge management processes by ensuring that AI tools can operate on a unified data set, thereby reducing discrepancies and inconsistencies in information retrieval.
+
+### Limitations of Off-the-Shelf MCP Solutions
+
+While various MCP implementations exist, many are constrained by their generic nature, which often fails to meet the nuanced requirements of specific applications. For instance, existing solutions may lack robust security measures or fine-grained access controls, leaving sensitive information vulnerable to exposure. Moreover, they frequently do not support advanced functionalities such as semantic search or custom write operations, which are critical for organizations that handle complex data sets. This inadequacy highlights the necessity for custom MCP servers tailored to the unique demands of specific environments.
+
+### Key Design Considerations for Custom MCP Servers
+
+Designing a custom MCP server requires careful consideration of several factors. The architecture should be lightweight to ensure minimal latency and efficient processing of requests. Security must be a top priority; the server should implement stringent access controls and exclusion protocols to safeguard sensitive data. Additionally, the user experience must be intuitive, enabling seamless interaction between AI agents and the server. These design principles will guide the development process and ensure that the server not only meets functional requirements but also aligns with organizational objectives.
+
+### Core Functionalities: Search, Read, and Write Operations
+
+The core functionalities of an MCP server can be categorized into three primary operations: search, read, and write.
+
+1. **Search Operation**: The search functionality should efficiently handle keyword queries across note titles and bodies. A simple yet effective implementation can utilize Python’s `grep` capabilities, allowing for rapid and predictable results.
+
+   ```python
+   import os
+   import re
+
+   def search_notes(vault_path, query):
+       results = []
+       for root, _, files in os.walk(vault_path):
+           for file in files:
+               if file.endswith('.md'):
+                   with open(os.path.join(root, file), 'r') as f:
+                       content = f.read()
+                       if re.search(query, content, re.IGNORECASE):
+                           results.append((file, content))
+       return results
+   ```
+
+2. **Read Operation**: This operation retrieves a specific note based on its path, allowing AI agents to access detailed information without ambiguity.
+
+   ```python
+   def read_note(vault_path, note_path):
+       with open(os.path.join(vault_path, note_path), 'r') as f:
+           return f.read()
+   ```
+
+3. **Write Operation**: Implementing an "inbox" pattern for writing new notes can mitigate risks associated with data corruption. This pattern allows new entries to be stored separately for review before being integrated into the main knowledge base.
+
+   ```python
+   import time
+
+   def save_note_to_inbox(vault_path, note_content):
+       inbox_path = os.path.join(vault_path, 'Inbox')
+       if not os.path.exists(inbox_path):
+           os.makedirs(inbox_path)
+       note_name = f"note_{int(time.time())}.md"
+       with open(os.path.join(inbox_path, note_name), 'w') as f:
+           f.write(note_content)
+   ```
+
+### Implementing Data Security and Privacy Protocols
+
+Ensuring data security is paramount in the design of an MCP server, especially when handling sensitive information. Exclusion protocols should be implemented at the server level to prevent the exposure of confidential data. For example, the server can be programmed to skip notes that match predefined patterns indicative of sensitive content, such as passwords or private client details. This proactive measure ensures that sensitive information is never accessible to AI agents, regardless of query phrasing.
+
+```python
+def is_sensitive(note_content):
+    sensitive_patterns = [r'\bpassword\b', r'\bcredit_card\b']
+    return any(re.search(pattern, note_content) for pattern in sensitive_patterns)
+
+def secure_search_notes(vault_path, query):
+    results = []
+    for root, _, files in os.walk(vault_path):
+        for file in files:
+            if file.endswith('.md'):
+                with open(os.path.join(root, file), 'r') as f:
+                    content = f.read()
+                    if not is_sensitive(content) and re.search(query, content, re.IGNORECASE):
+                        results.append((file, content))
+    return results
+```
+
+### Testing and Performance Optimization
+
+After implementing core functionalities, it is essential to conduct rigorous testing to ensure the server performs reliably under various conditions. Load testing can help identify bottlenecks and optimize response times. By simulating multiple concurrent requests, developers can evaluate the server's ability to handle stress. Key performance metrics such as response time, CPU usage, and memory consumption should be closely monitored to ensure the server operates efficiently.
+
+### Integrating the MCP Server with AI Tools
+
+The integration of the MCP server with various AI tools can significantly enhance overall workflow efficiency. AI systems such as Codex and Antigravity can be configured to interact with the MCP server, allowing for a unified access point to the knowledge base. This integration ensures that all AI agents utilize the same repository of information, streamlining processes and reducing the likelihood of inconsistencies.
+
+### Real-World Implementation: A Case Study
+
+A practical example of a custom MCP server in action can be seen in a video production studio that utilizes an Obsidian vault to manage scripts, client briefs, and project notes. By implementing a tailored MCP server, the studio enables AI agents to access this information efficiently, generating contextually relevant content while minimizing the time spent searching for data. The server’s design incorporates exclusion protocols to protect sensitive information such as client details and project budgets, ensuring that only authorized data is accessible to AI agents.
+
+Another example can be found in a healthcare setting where patient records are managed. A custom MCP server allows AI tools to query patient histories while ensuring that sensitive information, such as medical conditions and personal identifiers, are excluded from search results. This ensures compliance with data protection regulations while still providing valuable insights for clinical decision-making.
+
+### Future Enhancements and Scalability Considerations
+
+The potential for future enhancements to the MCP server is vast. Advanced features such as machine learning-driven semantic search capabilities could be integrated, allowing for more nuanced queries that go beyond simple keyword matching. Additionally, implementing a feedback loop where AI agents can suggest improvements to the knowledge base could foster a more dynamic and responsive system. Scalability considerations should also be addressed, ensuring that the server can handle increased data loads and user requests as organizational needs evolve.
+
+### Conclusion: The Strategic Advantage of Custom MCP Servers
+
+Building a custom MCP server provides organizations with a strategic advantage in managing knowledge and enhancing AI collaboration. By focusing on core functionalities, ensuring robust data security, and facilitating integration with various AI tools, organizations can create a powerful framework for knowledge management. As AI technologies continue to advance, the capabilities of MCP servers will evolve, paving the way for more sophisticated and effective AI integrations that drive productivity and innovation. The incorporation of real-world use cases demonstrates the practical applications and benefits of a tailored MCP server, making it an invaluable asset for organizations aiming to leverage AI in their operations.
+
+---
+
+## 📌 About This Article
+
+Enjoyed this article? Share your thoughts in the comments below. Found it useful? Subscribe for weekly technical deep-dives.
+
+**Source:** [Read the original discussion](https://dev.to/velocity-lab/building-a-tiny-mcp-server-for-an-obsidian-vault-98c)
+
+---
+
+<SocialShare title="Creating a Custom MCP Server for AI Integration" slug="creating-a-custom-mcp-server-for-ai-integration" />
+
+---
+
+## 💬 Join the Conversation
+
+Have thoughts on this? Questions or insights to share?
+
+> 💡 **Note:** Sign in with GitHub to leave a comment. It's free and takes 10 seconds.
+
+<GiscusComments />
+
+---
+
+<Newsletter
+  title="🚀 Stay Updated"
+  description="Get weekly insights on technology and innovation delivered to your inbox"
+  buttonText="Subscribe"
+  theme="secondary"
+/>
